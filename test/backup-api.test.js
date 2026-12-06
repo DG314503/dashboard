@@ -192,6 +192,18 @@ test('first backup: succeeds, is verified, honours exclusions', { skip: SKIP }, 
   assert.equal(op.results[0].verification.status, 'passed');
   assert.ok(op.results[0].summary.totalFiles >= 4);
   firstSnap = op.results[0].snapshotId;
+  // The operation keeps a readable log of what it did, also after it finished.
+  const log = op.log.map(e => e.message);
+  for (const re of [/^Requested \(manual\) by tester@example\.test/, /^Preparing sources$/, /^Backing up /, /^Engine finished on .*new, .*changed and .*unchanged files/, /verified \(full check passed\)/, /^Completed$/]) {
+    assert.ok(log.some(m => re.test(m)), `log has ${re}: ${JSON.stringify(log)}`);
+  }
+  assert.ok(op.log.every(e => e.at && ['info', 'progress', 'warning', 'error'].includes(e.level)));
+  // Lists leave the log out (it is fetched per operation).
+  const listed = (await req('GET', '/api/backup/activity?limit=5')).json.operations.find(o => o.id === op.id);
+  assert.equal(listed.log, undefined);
+  assert.equal(listed.logEntries, op.log.length);
+  const recent = (await req('GET', '/api/backup/operations')).json.recent.find(o => o.id === op.id);
+  assert.equal(recent.log, undefined);
   const rp = await req('GET', `/api/backup/restore-points?destinationId=${destId}&fresh=true`);
   const snaps = rp.json.destinations[0].snapshots;
   assert.equal(snaps.length, 1);
@@ -438,6 +450,77 @@ test('cancelling a running backup leaves no restore point', { skip: SKIP }, asyn
   assert.equal(op.status, 'cancelled', JSON.stringify(op));
   const after = (await req('GET', `/api/backup/restore-points?destinationId=${destId}&fresh=true`)).json.destinations[0].snapshots.length;
   assert.equal(after, before, 'no partial restore point');
+});
+
+// A bandwidth-limited repository and fresh random data, so a backup is
+// certainly still running while the test looks at it.
+async function throttledJob(name) {
+  const dir = path.join(root, `src-${name}`);
+  fs.mkdirSync(dir, { recursive: true });
+  for (let i = 0; i < 16; i++) fs.writeFileSync(path.join(dir, `r${i}.bin`), crypto.randomBytes(2 * 1024 * 1024));
+  const d = await req('POST', '/api/backup/destinations', { body: { type: 'local', name: `Throttled ${name}`, config: { path: path.join(root, 'repos', `throttled-${name}`) }, options: { uploadKiB: 256 } } });
+  assert.equal(d.status, 200, d.text);
+  const j = await req('POST', '/api/backup/jobs', { body: { name: `Throttled ${name}`, destinationIds: [d.json.id], sources: { paths: [dir] }, retention: { mode: 'keep-all' } } });
+  assert.equal(j.status, 200, j.text);
+  return j.json.id;
+}
+
+async function restartApi(extra) {
+  if (isWin) spawnSync('taskkill', ['/pid', String(api.pid), '/T', '/F'], { stdio: 'ignore' }); else api.kill('SIGKILL');
+  await sleep(800);
+  api = await startApi(extra);
+}
+
+test('a running backup shows live progress and its log in the operations list', { skip: SKIP }, async () => {
+  await restartApi({ AGENT_BACKUP_PROGRESS_NOTE_MS: '1000' });
+  const jid = await throttledJob('live');
+  const run = await req('POST', `/api/backup/jobs/${jid}/run`, { body: {} });
+  assert.equal(run.status, 200, run.text);
+  let live = null;
+  for (let i = 0; i < 300; i++) {
+    const list = (await req('GET', '/api/backup/operations')).json;
+    live = list.running.find(o => o.id === run.json.id);
+    if (live && live.progress && live.progress.finishing && live.log.some(e => e.level === 'progress')) break;
+    await sleep(100);
+  }
+  assert.ok(live, 'the running backup is listed');
+  assert.equal(live.jobId, jid);
+  assert.ok(live.progress && live.progress.totalFiles === 16, `progress reported: ${JSON.stringify(live.progress)}`);
+  assert.ok(live.progress.bytesDone >= 0 && live.progress.totalBytes >= 32 * 1024 * 1024);
+  const msgs = live.log.map(e => e.message);
+  assert.ok(msgs.some(m => /^Reading files and uploading new data/.test(m)), JSON.stringify(msgs));
+  assert.ok(msgs.includes('Counted 16 files, 32.0 MB in total.'), JSON.stringify(msgs));
+  // Reading is done long before the throttled upload: reported as such, not as a stuck 100%.
+  assert.match(live.phase, /^Finishing the upload to Throttled live$/);
+  assert.ok(msgs.some(m => /^Every file has been read./.test(m)), JSON.stringify(msgs));
+  assert.ok(live.log.some(e => e.level === 'progress' && /^Still uploading the remaining data/.test(e.message)), JSON.stringify(msgs));
+  const c = await req('POST', `/api/backup/operations/${run.json.id}/cancel`, { body: {} });
+  assert.equal(c.status, 200, c.text);
+  const op = await waitOp(run.json.id);
+  assert.equal(op.status, 'cancelled');
+  assert.ok(op.log.some(e => e.message === 'Cancel requested by tester@example.test.'), JSON.stringify(op.log));
+  assert.equal(op.log[op.log.length - 1].message, 'Cancelled');
+});
+
+test('stopping the agent interrupts a running backup: reported as interrupted, not cancelled', { skip: SKIP || (isWin ? 'needs POSIX signals' : false) }, async () => {
+  const jid = await throttledJob('stop');
+  const run = await req('POST', `/api/backup/jobs/${jid}/run`, { body: {} });
+  for (let i = 0; i < 300; i++) { const o = (await req('GET', `/api/backup/operations/${run.json.id}`)).json; if (o.status === 'running' && /Backing up/.test(o.phase)) break; await sleep(100); }
+  await sleep(500);
+  const exited = new Promise(r => api.once('exit', r));
+  api.kill('SIGTERM');
+  await exited;
+  api = await startApi();
+  let rec = null;
+  for (let i = 0; i < 60 && !rec; i++) {
+    rec = (await req('GET', '/api/backup/activity?limit=200')).json.operations.find(o => o.id === run.json.id);
+    if (!rec) await sleep(250);
+  }
+  assert.ok(rec, 'the run is in the history after the restart');
+  assert.equal(rec.status, 'interrupted');
+  const ev = (await req('GET', '/api/backup/internal/events')).json.events.filter(e => e.operationId === run.json.id);
+  assert.ok(ev.some(e => e.type === 'backup.interrupted'), JSON.stringify(ev));
+  assert.ok(!ev.some(e => e.type === 'backup.cancelled'), 'not reported as cancelled by the user');
 });
 
 test('an agent crash mid-backup is reported as interrupted after restart', { skip: SKIP }, async () => {

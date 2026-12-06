@@ -446,7 +446,10 @@ class Engine {
         env.RESTIC_REPOSITORY = `rclone:${REMOTE}:${remote.remotePath}`;
         const timeout = dest.options?.connectTimeoutSec || 30;
         const retries = this.settings.limits?.transferRetries ?? 5;
-        globalArgs.push('-o', `rclone.program=${tools.rclone.path}`);
+        // restic splits rclone.program like a shell command line, where a
+        // backslash is an escape: Windows paths go with forward slashes.
+        const program = IS_WIN ? tools.rclone.path.replace(/\\/g, '/') : tools.rclone.path;
+        globalArgs.push('-o', `rclone.program=${/\s/.test(program) ? `"${program}"` : program}`);
         globalArgs.push('-o', `rclone.args=serve restic --stdio --b2-hard-delete --contimeout ${timeout}s --timeout ${Math.max(60, timeout * 4)}s --low-level-retries ${Math.max(1, retries)}`);
       }
       const ctx = {
@@ -503,7 +506,9 @@ class Engine {
       collectStdout: expectArray,
       onLine: expectArray ? null : obj => {
         if (obj && obj.message_type === 'exit_error') exitError = obj.message;
-        else lines.push(obj);
+        // Progress lines arrive every second for as long as the run lasts:
+        // they go to onLine only, never into the returned list.
+        else if (!(obj && obj.message_type === 'status')) lines.push(obj);
         if (opts.onLine) opts.onLine(obj);
       },
     });

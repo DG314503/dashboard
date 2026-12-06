@@ -55,10 +55,10 @@ function register(app, ctx) {
 
   // Orderly shutdown: interrupt running engine processes (restic releases its
   // repository lock on SIGINT) and stop receivers. Runs that were interrupted
-  // are reported as such after the next start.
+  // are reported as interrupted (not cancelled) after the next start.
   const shutdown = () => {
     receiver.stopAll();
-    for (const rt of runtimes.values()) for (const op of rt.ops.values()) { try { op._abort.abort(); } catch {} }
+    for (const rt of runtimes.values()) rt.interruptForShutdown();
   };
   process.on('exit', () => receiver.stopAll());
   process.once('SIGTERM', () => { shutdown(); setTimeout(() => process.exit(0), 1000).unref?.(); });
@@ -667,7 +667,9 @@ function register(app, ctx) {
     const live = rt.listOps();
     const liveIds = new Set(live.map(o => o.id));
     const recent = (await rt.link.history({ limit: 30 })).filter(h => !liveIds.has(h.id));
-    return { running: live.filter(o => !TERMINAL.has(o.status)), recent: [...live.filter(o => TERMINAL.has(o.status)), ...recent].slice(0, 30) };
+    // Running operations carry their live log; finished ones are listed
+    // without it (GET operations/:op returns the whole record).
+    return { running: live.filter(o => !TERMINAL.has(o.status)), recent: [...live.filter(o => TERMINAL.has(o.status)), ...recent].slice(0, 30).map(withoutLog) };
   }));
 
   app.get('/api/backup/operations/:op', route(async req => {
@@ -683,7 +685,7 @@ function register(app, ctx) {
   app.post('/api/backup/operations/:op/cancel', route(async req => {
     const id = String(req.params.op);
     if (!/^op-[a-f0-9]{12}$/.test(id)) throw new OpError('Operation not found.', 404);
-    return req.backup.cancel(id);
+    return req.backup.cancel(id, req.hub.user);
   }));
 
   app.get('/api/backup/activity', route(async req => {
@@ -694,7 +696,7 @@ function register(app, ctx) {
     let events = (await rt.link.events({ after: 0, limit: 100000 })).events.reverse();
     if (jobId) events = events.filter(e => e.jobId === jobId);
     if (severity) events = events.filter(e => e.severity === severity);
-    const operations = await rt.link.history({ limit, jobId });
+    const operations = (await rt.link.history({ limit, jobId })).map(withoutLog);
     return { events: events.slice(0, limit), operations };
   }));
 
@@ -862,6 +864,13 @@ function register(app, ctx) {
   }));
 
   return { store, runtimeFor, scheduler };
+}
+
+// A finished operation without its log, for lists (the log can be long).
+function withoutLog(op) {
+  if (!op || !op.log) return op;
+  const { log, ...rest } = op;
+  return { ...rest, logEntries: log.length };
 }
 
 function dailyRunSeries(history, days) {
