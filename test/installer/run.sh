@@ -28,6 +28,7 @@ NODE_BIN="$(command -v node)"
 make_src() {
   local d="$WORK/$1"; mkdir -p "$d/tools"
   for f in check.js install-host.sh link.js package-lock.json package.json server.js transfer-agent.js tunnel.js uninstall-host.sh update-host.sh; do cp "$AGENT/$f" "$d/$f"; done
+  for f in "$AGENT"/backup-*.js; do cp "$f" "$d/"; done
   cp "$AGENT/tools/make-sums.js" "$d/tools/"; cp "$AGENT/.gitattributes" "$d/"
   (cd "$d" && node tools/make-sums.js >/dev/null)
   echo "$d"
