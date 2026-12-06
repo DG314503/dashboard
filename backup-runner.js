@@ -31,6 +31,8 @@ const { Mutex } = require('./backup-store');
 const PROTECTED_TAG = 'protected';
 const LABEL_PREFIX = 'label:';
 const TERMINAL = new Set(['succeeded', 'partial', 'failed', 'cancelled', 'interrupted', 'timed_out', 'skipped']);
+const OP_LOG_MAX = 150;                // log entries kept while an operation runs
+const PROGRESS_NOTE_MS = parseInt(process.env.AGENT_BACKUP_PROGRESS_NOTE_MS, 10) || 60_000;
 
 class OpError extends Error {
   constructor(message, status = 400, extra = {}) { super(message); this.status = status; this.expose = true; Object.assign(this, extra); }
@@ -70,6 +72,30 @@ function escapeGlob(p) {
 
 function summarizeError(err) {
   return { message: String(err && err.message || err).slice(0, 800), kind: err && err.kind || 'unknown', retryable: Boolean(err && err.retryable) };
+}
+
+// History keeps the outline of a run's log: every phase, warning and error,
+// plus its last few progress notes.
+function historyLog(log = []) {
+  const progress = new Set(log.filter(e => e.level === 'progress').slice(-5));
+  return log.filter(e => e.level !== 'progress' || progress.has(e)).slice(-60);
+}
+
+function fmtBytes(b) {
+  if (b == null || !Number.isFinite(Number(b))) return '?';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  let v = Number(b), i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${i === 0 ? v : v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
+}
+
+function fmtDurationShort(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60}s`;
+  const h = Math.floor(m / 60);
+  return h < 48 ? `${h}h ${m % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`;
 }
 
 function pickLabel(tags = []) {
@@ -129,33 +155,101 @@ class LinkRuntime {
   // ─── Operation lifecycle ──────────────────────────────────────────────────
   newOp(type, fields = {}) {
     const op = {
-      id: model.newId('op'), type, status: 'queued', phase: 'Waiting for a free slot', trigger: fields.trigger || 'manual',
+      id: model.newId('op'), type, status: 'queued', trigger: fields.trigger || 'manual',
       initiatedBy: fields.initiatedBy || null, jobId: fields.jobId || null, jobName: fields.jobName || null,
       destinationIds: fields.destinationIds || [], currentDestinationId: null, attempt: fields.attempt || 1,
-      progress: null, results: [], warnings: [], errors: [], startedAt: null, queuedAt: nowIso(), finishedAt: null,
+      progress: null, results: [], warnings: [], errors: [], log: [], startedAt: null, queuedAt: nowIso(), finishedAt: null,
       cancellable: true, detail: fields.detail || null,
     };
+    // Every phase change is also written to the operation's log.
+    let phase = 'Waiting for a free slot';
+    Object.defineProperty(op, 'phase', {
+      enumerable: true, configurable: true,
+      get: () => phase,
+      set: v => { if (v && v !== phase) { phase = v; this.note(op, v); } },
+    });
+    const who = op.initiatedBy && op.initiatedBy.email ? ` by ${op.initiatedBy.email}` : '';
+    this.note(op, `Requested (${op.trigger}${op.attempt > 1 ? `, attempt ${op.attempt}` : ''})${who}. Waiting for a free slot.`);
     op._abort = new AbortController();
     this.ops.set(op.id, op);
     return op;
   }
 
   publicOp(op) {
-    const { _abort, _child, ...rest } = op;
+    const { _abort, _child, _shutdown, ...rest } = op;
     return rest;
+  }
+
+  // The operation's log: timestamped notes shown live on the dashboard and
+  // kept (in outline) with its history. When the log is full the oldest
+  // progress note goes first, so phases, warnings and errors stay visible.
+  note(op, message, level = 'info') {
+    const log = op.log || (op.log = []);
+    log.push({ at: nowIso(), level, message: String(message).slice(0, 400) });
+    if (log.length > OP_LOG_MAX) {
+      const i = log.findIndex(e => e.level === 'progress');
+      log.splice(i >= 0 ? i : 0, 1);
+    }
+  }
+
+  // Logs engine progress: when the engine starts reporting, when it has
+  // counted everything there is to do (it says so, or the total stops
+  // growing), and then once a minute.
+  progressNoter(op, kind) {
+    let lastAt = 0, counted = false, total = null, totalSince = 0;
+    return (p, { counted: countedNow = false, finishingSince = 0 } = {}) => {
+      const now = Date.now();
+      if (!lastAt) {
+        lastAt = now;
+        this.note(op, kind === 'restore' ? 'Restoring files…' : 'Reading files and uploading new data (still counting the total)…');
+      }
+      if (!counted && p.totalFiles != null) {
+        if (p.totalFiles !== total) { total = p.totalFiles; totalSince = now; }
+        if (countedNow || now - totalSince >= 10_000) {
+          counted = true;
+          this.note(op, `Counted ${p.totalFiles.toLocaleString('en')} files, ${fmtBytes(p.totalBytes)} in total.`);
+        }
+      }
+      if (now - lastAt < PROGRESS_NOTE_MS) return;
+      lastAt = now;
+      if (finishingSince) {
+        this.note(op, `Still uploading the remaining data and saving the restore point (${fmtDurationShort((now - finishingSince) / 1000)} since every file was read).`, 'progress');
+        return;
+      }
+      const parts = [
+        p.percent != null && p.totalBytes ? `${p.percent}%` : null,
+        p.totalBytes ? `${fmtBytes(p.bytesDone)} of ${fmtBytes(p.totalBytes)}` : `${fmtBytes(p.bytesDone)} so far`,
+        `${(p.filesDone || 0).toLocaleString('en')}${p.totalFiles != null ? ` of ${p.totalFiles.toLocaleString('en')}` : ''} files`,
+        p.bytesPerSec ? `${fmtBytes(p.bytesPerSec)}/s` : null,
+        p.etaSec ? `about ${fmtDurationShort(p.etaSec)} left` : null,
+      ].filter(Boolean);
+      this.note(op, parts.join(' · '), 'progress');
+    };
   }
 
   listOps() { return [...this.ops.values()].map(o => this.publicOp(o)); }
 
   runningForJob(jobId) { return [...this.ops.values()].find(o => o.jobId === jobId && !TERMINAL.has(o.status) && ['backup'].includes(o.type)); }
 
-  cancel(opId) {
+  cancel(opId, by = null) {
     const op = this.ops.get(opId);
     if (!op || TERMINAL.has(op.status)) throw new OpError('That operation is not running.', 404);
     if (!op.cancellable) throw new OpError('This step cannot be interrupted safely; it will finish shortly.', 409);
+    this.note(op, `Cancel requested${by && by.email ? ` by ${by.email}` : ''}.`, 'warning');
     op.phase = 'Cancelling…';
     op._abort.abort();
     return this.publicOp(op);
+  }
+
+  // The agent is stopping (service restart, agent update, server shutdown).
+  // The run is interrupted, not cancelled: it stays recorded as running so
+  // the next start reports it as interrupted and schedules its retry.
+  interruptForShutdown() {
+    for (const op of this.ops.values()) {
+      if (TERMINAL.has(op.status)) continue;
+      op._shutdown = true;
+      try { op._abort.abort(); } catch {}
+    }
   }
 
   // Run fn(op) inside concurrency slots, persist start/finish, emit events.
@@ -167,6 +261,7 @@ class LinkRuntime {
         await hostSlots.acquire(signal);
       } catch (e) { this.slots.release(); throw e; }
     } catch (err) {
+      if (op._shutdown) return this.markInterrupted(op);
       return this.finish(op, 'cancelled', err, eventOnFinish);
     }
     op.status = 'running';
@@ -178,6 +273,7 @@ class LinkRuntime {
       const outcome = exclusiveDest ? await this.destLock(exclusiveDest).run(run) : await run();
       return await this.finish(op, (outcome && outcome.status) || 'succeeded', null, eventOnFinish);
     } catch (err) {
+      if (op._shutdown) return this.markInterrupted(op);
       const status = signal.aborted ? 'cancelled' : err && err.kind === 'timeout' ? 'timed_out' : 'failed';
       return await this.finish(op, status, err, eventOnFinish);
     } finally {
@@ -186,14 +282,30 @@ class LinkRuntime {
     }
   }
 
+  // In memory only: the running entry in the state file is left in place, so
+  // recoverInterrupted() records the run, its event and its retry on the next
+  // start (there may not be time to write them before the process exits).
+  markInterrupted(op) {
+    op.status = 'interrupted';
+    op.finishedAt = nowIso();
+    op.cancellable = false;
+    this.note(op, 'Interrupted: the agent is stopping (service restart, agent update or server shutdown).', 'error');
+    op.phase = 'Interrupted';
+    return this.publicOp(op);
+  }
+
   async finish(op, status, err, eventOnFinish) {
     op.status = status;
     op.finishedAt = nowIso();
     op.cancellable = false;
+    if (err && status !== 'cancelled') {
+      const msg = summarizeError(err).message;
+      if (!op.log.some(e => e.message.includes(msg))) this.note(op, msg, 'error');
+    }
     op.phase = { succeeded: 'Completed', partial: 'Completed with problems', failed: 'Failed', cancelled: 'Cancelled', timed_out: 'Stopped: maximum duration exceeded', skipped: 'Skipped' }[status] || status;
     if (err && !op.errors.some(e => e.message === err.message)) op.errors.push(summarizeError(err));
     await this.link.updateState(s => { delete s.running[op.id]; }).catch(() => {});
-    const record = this.publicOp(op);
+    const record = { ...this.publicOp(op), log: historyLog(op.log) };
     await this.link.appendHistory(record).catch(() => {});
     if (eventOnFinish) { try { await eventOnFinish(op, err); } catch {} }
     // Keep finished operations visible for a while, then drop them from memory.
@@ -216,6 +328,10 @@ class LinkRuntime {
         id, type: r.type, status: 'interrupted', trigger: r.trigger, jobId: r.jobId, jobName: job ? job.name : null,
         startedAt: r.startedAt, finishedAt: nowIso(), attempt: r.attempt || 1, results: [], warnings: [],
         errors: [{ message: 'The agent stopped while this operation was running (server restart or agent update). No restore point was recorded for the interrupted part.', kind: 'interrupted' }],
+        log: [
+          ...(r.startedAt ? [{ at: r.startedAt, level: 'info', message: `Started (${r.trigger || 'manual'}).` }] : []),
+          { at: nowIso(), level: 'error', message: 'Interrupted: the agent stopped while this was running (service restart, agent update or server shutdown). The detailed log of the interrupted run was not kept.' },
+        ],
       };
       await this.link.appendHistory(record);
       await this.emit({ type: r.type === 'restore' ? 'restore.failed' : 'backup.interrupted', severity: 'error', jobId: r.jobId, jobName: record.jobName, operationId: id, message: `${r.type === 'restore' ? 'Restore' : 'Backup'} ${record.jobName ? `"${record.jobName}" ` : ''}was interrupted by an agent restart.` });
@@ -647,6 +763,7 @@ class LinkRuntime {
         const file = path.join(dbDir, `${db.container}.${bfs.DUMP[db.engine].ext}`);
         const r = await bfs.dumpDatabase(this.ctx, { container: db.container, engine: db.engine, file, maxBytes: maxBytes - used, signal });
         used += r.bytes;
+        this.note(op, `Dumped the ${db.engine} database in ${db.container} (${fmtBytes(r.bytes)}).`);
         if (!r.bytes) warnings.push(`The ${db.engine} dump of ${db.container} is empty.`);
       }
       paths.push(dbDir);
@@ -715,14 +832,17 @@ class LinkRuntime {
       op.phase = 'Preparing sources';
       sources = await this.buildSources(job, signal, op);
       op.warnings.push(...sources.warnings.map(message => ({ message })));
+      for (const w of sources.warnings) this.note(op, w, 'warning');
       for (const name of job.hooks.pauseContainers) {
         const info = await this.docker.inspectRunning(name).catch(() => null);
-        if (info && info.running) { await this.docker.pause(name); paused.push(name); }
+        if (info && info.running) { await this.docker.pause(name); paused.push(name); this.note(op, `Paused container ${name} for a consistent copy.`); }
       }
       const listFile = path.join(this.link.tmpDir, `files-${op.id}`);
       const exFile = path.join(this.link.tmpDir, `exclude-${op.id}`);
       await fs.writeFile(listFile, sources.paths.join('\n') + '\n', { mode: 0o600 });
-      await fs.writeFile(exFile, this.exclusionPatterns(job).join('\n') + '\n', { mode: 0o600 });
+      const exclusions = this.exclusionPatterns(job);
+      await fs.writeFile(exFile, exclusions.join('\n') + '\n', { mode: 0o600 });
+      this.note(op, `Backing up ${sources.paths.length === 1 ? sources.paths[0] : `${sources.paths.length} locations`}, with ${exclusions.length} exclusion pattern(s).`);
       const runId = op.id.replace(/^op-/, '');
       try {
         for (const destId of job.destinationIds) {
@@ -751,6 +871,11 @@ class LinkRuntime {
               let summary = null;
               const errors = [];
               let lastBytes = 0, lastAt = Date.now(), speed = 0;
+              const progressNote = this.progressNoter(op, 'backup');
+              // restic counts data as processed once it is read and packed,
+              // before it is uploaded; on a slow uplink the last packs are
+              // still uploading after it reaches 100%.
+              let finishingSince = 0;
               const { lines, result: r } = await engine.resticJson(rctx, args, {
                 okCodes: [0, 3], signal, timeoutMs: remaining(),
                 onSpawn: child => { op._child = child; this.link.updateState(s => { if (s.running[op.id]) s.running[op.id].pid = child.pid; }).catch(() => {}); },
@@ -765,8 +890,23 @@ class LinkRuntime {
                       bytesPerSec: Math.round(speed), elapsedSec: o.seconds_elapsed ?? null, etaSec: o.seconds_remaining ?? null,
                       currentFiles: (o.current_files || []).slice(0, 3).map(f => rctx.redact(f)), errorCount: o.error_count || 0, destinationId: destId,
                     };
+                    const allRead = o.percent_done >= 1 && o.total_files != null && (o.files_done || 0) >= o.total_files;
+                    // restic reports a time estimate only once it has counted everything.
+                    progressNote(op.progress, { counted: o.seconds_remaining != null || allRead, finishingSince });
+                    if (allRead && !finishingSince) {
+                      finishingSince = now;
+                      op.phase = `Finishing the upload to ${dest.name}`;
+                      this.note(op, 'Every file has been read. The remaining data is being uploaded and the restore point saved; the engine does not report upload progress for this last part.');
+                    } else if (!allRead && finishingSince && o.percent_done < 0.999) {
+                      finishingSince = 0;               // more files turned up
+                      op.phase = `Backing up to ${dest.name}`;
+                    }
+                    op.progress.finishing = Boolean(finishingSince);
                   } else if (o.message_type === 'error') {
-                    if (errors.length < 200) errors.push({ message: rctx.redact((o.error && o.error.message) || o.message || 'error'), item: o.item ? rctx.redact(o.item) : null, during: o.during || null });
+                    const e = { message: rctx.redact((o.error && o.error.message) || o.message || 'error'), item: o.item ? rctx.redact(o.item) : null, during: o.during || null };
+                    if (errors.length < 200) errors.push(e);
+                    if (errors.length <= 20) this.note(op, `Could not read ${e.item || 'an item'}: ${e.message}`, 'warning');
+                    else if (errors.length === 21) this.note(op, 'More items could not be read; they are counted but not listed here.', 'warning');
                   } else if (o.message_type === 'summary') summary = o;
                 },
               });
@@ -780,8 +920,12 @@ class LinkRuntime {
                 dedupSavedBytes: summary.total_bytes_processed != null && summary.data_added != null ? Math.max(0, summary.total_bytes_processed - summary.data_added) : null,
               };
               result.fileErrors = errors.slice(0, 50);
+              if (summary) {
+                this.note(op, `Engine finished on ${dest.name}: ${(summary.files_new || 0).toLocaleString('en')} new, ${(summary.files_changed || 0).toLocaleString('en')} changed and ${(summary.files_unmodified || 0).toLocaleString('en')} unchanged files; `
+                  + `${fmtBytes(summary.data_added)} of new data (${fmtBytes(summary.data_added_packed)} stored after compression) in ${fmtDurationShort(summary.total_duration)}${errors.length ? `; ${errors.length} item(s) could not be read` : ''}.`);
+              }
               if (!summary || !summary.snapshot_id) {
-                if (job.method.skipIfUnchanged && r.code === 0) { result.status = 'unchanged'; return; }
+                if (job.method.skipIfUnchanged && r.code === 0) { result.status = 'unchanged'; this.note(op, `Nothing changed since the last restore point, so none was added on ${dest.name}.`); return; }
                 throw new OpError('The backup engine finished without reporting a restore point.', 502, { kind: 'engine' });
               }
               result.snapshotId = summary.snapshot_id;
@@ -794,6 +938,8 @@ class LinkRuntime {
               op.phase = `Verifying the restore point on ${dest.name}`;
               op.cancellable = true;
               result.verification = await this.verifyRun(rctx, dest, summary.snapshot_id, runId, job.method, signal);
+              if (result.verification.status === 'passed') this.note(op, `Restore point ${summary.snapshot_id.slice(0, 8)} on ${dest.name} verified (${job.method.verify} check passed).`);
+              else this.note(op, `Restore point ${summary.snapshot_id.slice(0, 8)} on ${dest.name} failed verification: ${result.verification.message}`, 'error');
               if (result.verification.status !== 'passed') {
                 result.status = 'failed';
                 result.error = { message: `Verification failed: ${result.verification.message}`, kind: 'verify' };
@@ -805,12 +951,19 @@ class LinkRuntime {
 
             // Retention only after a verified, complete backup of this job.
             if (result.status === 'succeeded' && job.retention.mode === 'policy') {
-              if (dest.options.appendOnly) result.retention = { skipped: true, reason: 'Append-only storage: expired restore points are kept.' };
+              if (dest.options.appendOnly) { result.retention = { skipped: true, reason: 'Append-only storage: expired restore points are kept.' }; this.note(op, `Retention skipped on ${dest.name}: ${result.retention.reason}`); }
               else {
                 op.phase = `Applying retention on ${dest.name}`;
                 op.cancellable = false;
-                try { result.retention = await this.applyRetention(job, dest, { dryRun: false, initiatedBy: op.initiatedBy, opId: op.id }); }
-                catch (err) { result.retention = { error: summarizeError(err) }; op.warnings.push({ message: `Retention on ${dest.name} failed: ${err.message}` }); }
+                try {
+                  result.retention = await this.applyRetention(job, dest, { dryRun: false, initiatedBy: op.initiatedBy, opId: op.id });
+                  const removed = (result.retention && result.retention.removed && result.retention.removed.length) || 0;
+                  this.note(op, removed ? `Retention removed ${removed} expired restore point(s) from ${dest.name}.` : `Retention on ${dest.name}: nothing has expired.`);
+                } catch (err) {
+                  result.retention = { error: summarizeError(err) };
+                  op.warnings.push({ message: `Retention on ${dest.name} failed: ${err.message}` });
+                  this.note(op, `Retention on ${dest.name} failed: ${err.message}`, 'warning');
+                }
                 op.cancellable = true;
               }
             }
@@ -819,6 +972,7 @@ class LinkRuntime {
             if (signal.aborted) throw err;
             result.status = 'failed';
             result.error = summarizeError(err);
+            this.note(op, `${this.destName(destId)}: ${result.error.message}`, 'error');
             if (err.kind === 'timeout') throw err;
           } finally {
             op._child = null;
@@ -1209,6 +1363,7 @@ class LinkRuntime {
           for (const p of this.restoreIncludes(req)) args.push('--include', p);
           if (req.verify) args.push('--verify');
           if (!req.restoreXattrs) args.push('--exclude-xattr', '*');
+          const progressNote = this.progressNoter(op, 'restore');
           const r = await rctx.restic(args, {
             signal,
             onSpawn: c => { op._child = c; },
@@ -1221,12 +1376,17 @@ class LinkRuntime {
                   bytesDone: (o.bytes_restored || 0) + (o.bytes_skipped || 0), totalBytes: o.total_bytes ?? null,
                   elapsedSec: o.seconds_elapsed ?? null, etaSec: o.seconds_remaining ?? null,
                 };
+                progressNote(op.progress, { counted: op.progress.totalFiles != null });
               } else if (o.message_type === 'error') {
-                if (errors.length < 200) errors.push({ message: rctx.redact((o.error && o.error.message) || 'error'), item: o.item ? String(o.item) : null });
+                const e = { message: rctx.redact((o.error && o.error.message) || 'error'), item: o.item ? String(o.item) : null };
+                if (errors.length < 200) errors.push(e);
+                if (errors.length <= 20) this.note(op, `Problem with ${e.item || 'an item'}: ${e.message}`, 'warning');
+                else if (errors.length === 21) this.note(op, 'More items reported problems; they are counted but not listed here.', 'warning');
               } else if (o.message_type === 'summary') summary = o;
             },
           });
           op._child = null;
+          if (summary) this.note(op, `Engine finished: ${(summary.files_restored || 0).toLocaleString('en')} files restored (${fmtBytes(summary.bytes_restored)}), ${(summary.files_skipped || 0).toLocaleString('en')} already up to date${errors.length ? `, ${errors.length} problem(s)` : ''}.`);
           if (r.code !== 0 && !(r.code === 1 && summary && (summary.files_restored || summary.files_skipped))) {
             const { engineFailure } = require('./backup-engine'); throw engineFailure(r, r.stderrTail);
           }
@@ -1236,6 +1396,7 @@ class LinkRuntime {
           op.cancellable = false;
           const stats = await this.mergeStaged(restoreInto, target, req.conflict, req.target.type !== 'original');
           op.results.push({ destinationId: dest.id, status: 'succeeded', merge: stats });
+          this.note(op, `Merged: ${stats.created} new, ${stats.renamed} renamed, ${stats.skipped} existing files kept.`);
         }
       } finally {
         if (staged) await fs.rm(restoreInto, { recursive: true, force: true }).catch(() => {});
