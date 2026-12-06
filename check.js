@@ -7,7 +7,9 @@
 const { execFileSync } = require('child_process');
 const path = require('path');
 
-const FILES = ['tunnel.js', 'server.js', 'link.js', 'transfer-agent.js', 'check.js'];
+const FILES = ['tunnel.js', 'server.js', 'link.js', 'transfer-agent.js', 'check.js',
+  'backup-agent.js', 'backup-cron.js', 'backup-engine.js', 'backup-fs.js', 'backup-keys.js', 'backup-model.js',
+  'backup-receiver.js', 'backup-runner.js', 'backup-scheduler.js', 'backup-store.js'];
 const OPTIONAL = new Set(['@homebridge/node-pty-prebuilt-multiarch']); // terminal falls back without it
 
 let ok = true;

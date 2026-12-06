@@ -105,6 +105,8 @@ function capabilities() {
     transferImport: process.env.AGENT_TRANSFER_IMPORT !== 'false',
     transferVersion: 1,
     secretRotation: true,
+    backup: process.env.AGENT_BACKUP !== 'false',
+    backupVersion: 1,
   };
 }
 
@@ -189,6 +191,14 @@ function startLocalApi() {
   status.localApiPid = child.pid;
   child.on('message', m => {
     if (m && m.type === 'ready') { status.localApi = 'up'; writeStatus(); }
+    // New backup events for one link: nudge that link's hub connection so the
+    // hub collects them (notifications). Only the matching link is told.
+    if (m && m.type === 'backup-nudge' && typeof m.linkId === 'string') {
+      const conn = authConns.get(m.linkId);
+      if (conn && conn.ws && conn.ws.readyState === WebSocket.OPEN) {
+        try { conn.ws.send(JSON.stringify({ kind: 'backup-nudge' })); } catch {}
+      }
+    }
   });
   child.on('exit', code => {
     status.localApi = 'crashed';
@@ -226,6 +236,10 @@ function relayHttp(conn, msg, send) {
     path: reqPath + qs,
     headers: {
       'x-agent-local-token': LOCAL_TOKEN,
+      // Which dashboard link (server id) this request arrived on. Set here,
+      // from the authenticated connection — never taken from the hub message —
+      // so backup state can be isolated per link.
+      'x-agent-link-id': conn.cred.serverId,
       ...(payload != null ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {}),
     },
   }, res => {

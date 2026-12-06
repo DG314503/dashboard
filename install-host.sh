@@ -26,6 +26,8 @@
 #   AGENT_REF           branch or tag to install (default main)
 #   AGENT_COMMIT        exact commit to install; verified after download (recommended)
 #   INSTALL_DOCKER=0    do not install Docker when it is missing (SKIP_DOCKER_INSTALL=1 also works)
+#   INSTALL_BACKUP_TOOLS=0  do not install the backup engine (restic + rclone); backups
+#                       then use restic/rclone from PATH if present (restic >= 0.17, rclone >= 1.60)
 #   ALLOW_INSECURE_HUB=1  permit a ws:// hub URL (private networks only)
 #
 # Other modes:
@@ -88,6 +90,7 @@ main() {
   verify_sources
   ensure_node
   ensure_docker
+  ensure_backup_tools
   stage_release
   write_config
   write_unit
@@ -264,7 +267,9 @@ verify_sources() {
   for f in "${FILES[@]}"; do
     [[ "$f" =~ ^[A-Za-z0-9._-]+$ ]] || die "unexpected path in SHA256SUMS: $f"
   done
-  for f in tunnel.js server.js link.js transfer-agent.js check.js package.json package-lock.json; do
+  for f in tunnel.js server.js link.js transfer-agent.js check.js package.json package-lock.json \
+           backup-agent.js backup-cron.js backup-engine.js backup-fs.js backup-model.js backup-receiver.js \
+           backup-runner.js backup-scheduler.js backup-store.js; do
     printf '%s\n' "${FILES[@]}" | grep -qx "$f" || die "SHA256SUMS does not cover required file $f"
   done
   info "${#FILES[@]} files verified"
@@ -331,6 +336,61 @@ ensure_docker() {
     systemctl enable --now docker >/dev/null 2>&1 || warn "Docker is installed but its daemon could not be started; start it manually."
   fi
   return 0
+}
+
+# ─── Backup engine (restic + rclone) ────────────────────────────────────────
+# Official release binaries, pinned to exact versions and verified against
+# the SHA-256 values below (taken from the projects' published SHA256SUMS)
+# before anything is installed. Installed under /opt/dashboard-agent-tools,
+# separate from any system restic/rclone the host may have.
+readonly RESTIC_VERSION=0.20.0
+readonly RCLONE_VERSION=1.76.0
+restic_sha() { case "$1" in amd64) echo 0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7 ;; arm64) echo 1188daded239bccb5952a01d2ad33e77a0d3dc34f9d9fc1e7fdda618d44938ef ;; esac; }
+rclone_sha() { case "$1" in amd64) echo b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7 ;; arm64) echo ee169016675e23a69d77240565133ff7dbc9b33d16fa8f7053d4af39f1eaeb78 ;; esac; }
+
+ensure_backup_tools() {
+  local tools="$TEST_ROOT/opt/dashboard-agent-tools/bin"
+  if [[ "${INSTALL_BACKUP_TOOLS:-1}" == 0 ]]; then
+    warn "backup engine installation skipped by request (INSTALL_BACKUP_TOOLS=0)."
+    return 0
+  fi
+  if [[ -n "$TEST_ROOT" && -z "${BACKUP_TOOLS_ARCHIVE_DIR:-}" ]]; then
+    info "backup engine: skipped in test sandbox"
+    return 0
+  fi
+  local a
+  case "$ARCH" in x86_64) a=amd64 ;; aarch64|arm64) a=arm64 ;; *)
+    warn "no pinned backup engine build for $ARCH; install restic (>= 0.17) and rclone (>= 1.60) yourself to use backups."
+    return 0 ;;
+  esac
+  if [[ -x "$tools/restic" && -x "$tools/rclone" ]] \
+     && "$tools/restic" version 2>/dev/null | grep -q "restic $RESTIC_VERSION " \
+     && "$tools/rclone" version 2>/dev/null | grep -q "rclone v$RCLONE_VERSION\$"; then
+    info "backup engine: restic $RESTIC_VERSION, rclone $RCLONE_VERSION (already installed)"
+    return 0
+  fi
+  log "Installing the backup engine (restic $RESTIC_VERSION, rclone $RCLONE_VERSION)..."
+  command -v bunzip2 >/dev/null 2>&1 || pkg_install bzip2
+  command -v unzip   >/dev/null 2>&1 || pkg_install unzip
+  local rfile="restic_${RESTIC_VERSION}_linux_${a}.bz2" cfile="rclone-v${RCLONE_VERSION}-linux-${a}.zip" dir="${BACKUP_TOOLS_ARCHIVE_DIR:-}"
+  if [[ -z "$dir" ]]; then
+    dir="$WORK/backup-tools"; mkdir -p "$dir"
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --max-time 300 -o "$dir/$rfile" \
+      "https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/${rfile}" || { warn "could not download restic; backups stay unavailable until it is installed."; return 0; }
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --max-time 300 -o "$dir/$cfile" \
+      "https://downloads.rclone.org/v${RCLONE_VERSION}/${cfile}" || { warn "could not download rclone; cloud/remote storage stays unavailable until it is installed."; return 0; }
+  fi
+  echo "$(restic_sha "$a")  $dir/$rfile" | sha256sum -c --quiet - || die "restic download does not match its pinned SHA-256 (corrupted or tampered)."
+  echo "$(rclone_sha "$a")  $dir/$cfile" | sha256sum -c --quiet - || die "rclone download does not match its pinned SHA-256 (corrupted or tampered)."
+  local unpack="$WORK/backup-tools-unpack"
+  rm -rf "$unpack"; mkdir -p "$unpack"
+  bunzip2 -c "$dir/$rfile" > "$unpack/restic"
+  unzip -q -j "$dir/$cfile" "rclone-v${RCLONE_VERSION}-linux-${a}/rclone" -d "$unpack"
+  install -d -m 0755 "$tools"
+  install -m 0755 "${OWNER[@]}" "$unpack/restic" "$tools/restic"
+  install -m 0755 "${OWNER[@]}" "$unpack/rclone" "$tools/rclone"
+  "$tools/restic" version >/dev/null 2>&1 || die "the installed restic does not run on this host."
+  info "backup engine: $("$tools/restic" version | head -n1); $("$tools/rclone" version | head -n1)"
 }
 
 # ─── Release staging ─────────────────────────────────────────────────────────

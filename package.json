@@ -1,6 +1,6 @@
 {
   "name": "dashboard-agent",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Server agent — dials out to the dashboard hub and proxies local server management over a tunnel.",
   "main": "tunnel.js",
   "engines": {
@@ -11,7 +11,8 @@
     "link": "node link.js",
     "check": "node check.js",
     "sums": "node tools/make-sums.js",
-    "test": "node tools/make-sums.js --check && node --test --test-concurrency=1 test/local-api.test.js test/installer.test.js"
+    "test": "node tools/make-sums.js --check && node --test --test-concurrency=1 --test-timeout=600000 test/local-api.test.js test/installer.test.js test/backup-unit.test.js test/backup-api.test.js test/backup-providers.test.js test/backup-docker.test.js",
+    "backup-keys": "node backup-keys.js"
   },
   "dependencies": {
     "@homebridge/node-pty-prebuilt-multiarch": "^0.11.14",

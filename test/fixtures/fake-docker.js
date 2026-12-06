@@ -195,6 +195,12 @@ switch (cmd) {
   case 'logs': out(`fake log line for ${rest[rest.length - 1]}\n`); break;
   case 'volume': {
     const s = load();
+    // Only the "{{json .}}" format returns JSON objects; "{{.Name}}" (used by
+    // the transfer engine) and no format return plain names.
+    if (rest[0] === 'ls' && rest.includes('--format') && /json/.test(rest[rest.indexOf('--format') + 1] || '')) {
+      for (const [n, mp] of Object.entries(s.volumes)) out(JSON.stringify({ Name: n, Driver: 'local', Mountpoint: mp }) + '\n');
+      break;
+    }
     if (rest[0] === 'ls') { out(Object.keys(s.volumes).join('\n') + (Object.keys(s.volumes).length ? '\n' : '')); break; }
     if (rest[0] === 'rm') { withLock(() => { const st = load(); for (const n of rest.slice(1)) {
       if ((st.failVolumeRm || []).includes(n)) die('fake volume rm failure');
@@ -215,9 +221,11 @@ switch (cmd) {
   case 'image': out('amd64|linux|1\n'); break;
   case 'inspect': {
     const s = load();
-    const c = s.containers.find(x => x.ID === rest[rest.length - 1]);
+    const c = s.containers.find(x => x.ID === rest[rest.length - 1] || x.Names === rest[rest.length - 1]);
     if (!c) die('no such container');
-    if (rest.includes('--format')) out(JSON.stringify(c.mounts) + '\n');
+    const fmt = rest.includes('--format') ? rest[rest.indexOf('--format') + 1] : '';
+    if (fmt.includes('.State.Running')) out(`${c.State === 'running'}|${c.Image}|${c.ID}\n`);
+    else if (rest.includes('--format')) out(JSON.stringify(c.mounts) + '\n');
     else out(JSON.stringify([{ Created: c.CreatedAt, Config: { Labels: {
       'com.docker.compose.project.config_files': c.composeConfigFile,
       'com.docker.compose.project': c.project,
@@ -237,10 +245,36 @@ switch (cmd) {
     out(`${rest[0]}\n`);
     break;
   }
+  case 'pause': case 'unpause': {
+    withLock(() => { const s = load(); const c = s.containers.find(x => x.ID === rest[0] || x.Names === rest[0]); if (!c) die('no such container'); c.paused = cmd === 'pause'; save(s); });
+    out(`${rest[0]}\n`);
+    break;
+  }
   case 'exec': {
     const s = load();
-    const c = s.containers.find(x => x.ID === rest[0] || x.Names === rest[0]);
+    const interactive = rest[0] === '-i';
+    const target = interactive ? rest[1] : rest[0];
+    const c = s.containers.find(x => x.ID === target || x.Names === target);
     if (!c || c.State !== 'running') die('fake exec: container is not running');
+    const script = rest[rest.length - 1] || '';
+    // Database dump / restore simulation: the "database" content lives in
+    // state.databases[<container name>].
+    if (/pg_dumpall|mysqldump|mariadb-dump|mongodump|redis-cli --rdb/.test(script)) {
+      if ((s.failDump || []).includes(c.Names)) die('fake dump failure: authentication failed');
+      out(`-- fake dump of ${c.Names}\n${(s.databases || {})[c.Names] || ''}\n`);
+      break;
+    }
+    if (interactive && /psql|exec mysql|exec mariadb|mongorestore/.test(script)) {
+      const chunks = [];
+      process.stdin.on('data', d => chunks.push(d));
+      process.stdin.on('end', () => withLock(() => {
+        const st = load();
+        st.restoredDatabases = st.restoredDatabases || {};
+        st.restoredDatabases[c.Names] = Buffer.concat(chunks).toString('utf-8');
+        save(st);
+      }));
+      break;
+    }
     if (s.failCaddyReloadOnce && rest.includes('caddy') && rest.includes('reload')) {
       delete s.failCaddyReloadOnce;
       save(s);

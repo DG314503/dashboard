@@ -2867,6 +2867,9 @@ transferHooks = require('./transfer-agent').register(app, {
   listDockerContainers, findContainerForService, getContainerStatus, getDockerStatus,
 });
 
+// ─── Backup & restore (driven only by the hub, scoped per dashboard link) ────
+require('./backup-agent').register(app, { DOCKER, execCmd, shQuote });
+
 // Unknown routes: JSON 404 (no SPA fallback — this API has no UI).
 app.use((req, res) => res.status(404).json({ success: false, error: 'Not found.' }));
 
