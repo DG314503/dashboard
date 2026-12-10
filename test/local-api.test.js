@@ -174,6 +174,25 @@ test("another compose project's container is never attributed to this service", 
   assert.equal(web.containerId, 'c'.repeat(64));
 });
 
+test('Status Watch discovers containers from all projects and Caddy', async () => {
+  writeState({ containers: [
+    ctr('1'.repeat(64), 'proj-test-caddy-1', 'proj-test', 'caddy', 'running'),
+    ctr('2'.repeat(64), 'otherproj-api-1', 'otherproj', 'api', 'exited'),
+  ], volumes: {}, networks: ['bridge'] });
+  fs.writeFileSync(path.join(root, 'server', 'Caddyfile'), 'example.test {\n  reverse_proxy localhost:3000\n}\n');
+  const docker = await req('GET', '/api/docker/containers');
+  assert.equal(docker.status, 200);
+  assert.equal(docker.json.available, true);
+  assert.deepEqual(docker.json.containers.map(c => [c.project, c.service, c.status]), [
+    ['proj-test', 'caddy', 'running'], ['otherproj', 'api', 'stopped'],
+  ]);
+  const caddy = await req('GET', '/api/caddy/status');
+  assert.equal(caddy.status, 200);
+  assert.equal(caddy.json.source, 'docker');
+  assert.equal(caddy.json.status, 'running');
+  assert.deepEqual(caddy.json.sites, ['example.test']);
+});
+
 test('concurrent stats requests share one docker invocation', async () => {
   const before = calls().filter(c => c.startsWith('stats')).length;
   await Promise.all(Array.from({ length: 6 }, () => req('GET', '/api/system/container-stats')));

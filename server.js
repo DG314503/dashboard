@@ -735,16 +735,18 @@ async function appendCaddyBlock(block) {
   return true;
 }
 
-async function listDockerContainers() {
+async function queryDockerContainers() {
   try {
     const { stdout } = await execCmd(`${DOCKER} ps -a --no-trunc --format "{{json .}}"`);
-    return stdout.trim().split('\n')
-      .filter(l => l.trim())
-      .map(l => { try { return JSON.parse(l); } catch { return null; } })
-      .filter(Boolean);
-  } catch {
-    return [];
+    const containers = stdout.trim().split('\n').filter(l => l.trim()).map(l => JSON.parse(l));
+    return { available: true, containers, error: null };
+  } catch (err) {
+    return { available: false, containers: [], error: String(err.message || 'Docker container listing failed.').slice(0, 200) };
   }
+}
+
+async function listDockerContainers() {
+  return (await queryDockerContainers()).containers;
 }
 
 // Probe whether the docker daemon is actually reachable on this host. We use
@@ -1553,6 +1555,20 @@ app.get('/api/docker/status', async (req, res) => {
   res.json(await getDockerStatus());
 });
 
+// Read-only inventory for Status Watch. Include containers from every Compose
+// project, not just services in the selected main compose file.
+app.get('/api/docker/containers', async (req, res) => {
+  const { available, error, containers } = await queryDockerContainers();
+  res.json({ available, error,
+    containers: containers.slice(0, 300).map(c => {
+      const labels = labelsObject(c.Labels);
+      return { name: containerNames(c)[0] || '', status: getContainerStatus(c),
+        project: labels['com.docker.compose.project'] || null,
+        service: labels['com.docker.compose.service'] || null,
+        image: c.Image || null };
+    }).filter(c => c.name) });
+});
+
 // GET /api/services/diagnose — debugging endpoint. Returns the raw container
 // list AND, for every compose service, exactly which container matched it
 // (or didn't) and why. Use when the dashboard shows wrong states:
@@ -2163,6 +2179,41 @@ app.get('/api/caddy', async (req, res) => {
     if (err.code === 'ENOENT') return res.json({ success: true, content: '', path: CADDYFILE });
     res.json({ success: false, error: err.message });
   }
+});
+
+app.get('/api/caddy/status', async (req, res) => {
+  const [docker, content] = await Promise.all([
+    queryDockerContainers(), readTextIfExists(CADDYFILE, ''),
+  ]);
+  const caddy = docker.containers.filter(c => {
+    const labels = labelsObject(c.Labels);
+    return labels['com.docker.compose.service'] === 'caddy'
+      || containerNames(c).some(name => /^caddy(?:[-_]|$)/i.test(name))
+      || /(?:^|\/)caddy(?::|@|$)/i.test(String(c.Image || ''));
+  });
+  const sites = parseCaddyBlocks(content).map(block => block.title).slice(0, 100);
+  const dockerCaddyStatus = caddy.length ? aggregateContainerStatus(caddy) : null;
+  if (dockerCaddyStatus === 'running') return res.json({ source: 'docker', status: 'running',
+    configured: Boolean(content.trim()), sites, containerNames: caddy.flatMap(containerNames).slice(0, 20) });
+
+  let hostStatus = null;
+  try {
+    const { stdout } = await execCmd('systemctl show caddy --property=LoadState --property=ActiveState --no-pager', 5000);
+    const props = Object.fromEntries(stdout.trim().split(/\r?\n/).map(line => line.split('=', 2)));
+    if (props.LoadState && props.LoadState !== 'not-found') {
+      hostStatus = props.ActiveState === 'active' ? 'running'
+        : ['inactive', 'failed'].includes(props.ActiveState) ? 'stopped' : 'unknown';
+    }
+  } catch { /* A containerized agent may not have access to host systemd. */ }
+  if (hostStatus === 'running') return res.json({ source: 'systemd', status: 'running',
+    configured: Boolean(content.trim()), sites, containerNames: [] });
+  if (dockerCaddyStatus) return res.json({ source: 'docker', status: dockerCaddyStatus,
+    configured: Boolean(content.trim()), sites, containerNames: caddy.flatMap(containerNames).slice(0, 20) });
+  if (hostStatus) return res.json({ source: 'systemd', status: hostStatus,
+    configured: Boolean(content.trim()), sites, containerNames: [] });
+  res.json({ source: content.trim() ? 'configuration' : docker.available ? 'none' : 'unverified',
+    status: content.trim() || !docker.available ? 'unknown' : 'not detected',
+    configured: Boolean(content.trim()), sites, containerNames: [] });
 });
 
 app.put('/api/caddy', async (req, res) => {
