@@ -1,7 +1,7 @@
 const express = require('express');
 const net = require('net');
 const crypto = require('crypto');
-const { exec, spawn } = require('child_process');
+const { exec, spawn, execFileSync } = require('child_process');
 const fsSync = require('fs');
 const fs = fsSync.promises;
 const path = require('path');
@@ -2380,7 +2380,7 @@ app.put('/api/config', async (req, res) => {
 // ─── System ──────────────────────────────────────────────────────────────────
 
 const REPORTER_STATUS_FILE = process.env.REPORTER_STATUS_FILE || '/run/server-watcher-reporter/status.json';
-const REPORTER_EMAIL_CONFIG_FILE = process.env.REPORTER_EMAIL_CONFIG_FILE || '/etc/server-watcher-reporter/fallback.json';
+const REPORTER_EMAIL_CONFIG_FILE = process.env.REPORTER_EMAIL_CONFIG_FILE || '/var/lib/server-watcher-reporter/fallback.json';
 const REPORTER_EMAIL_DEFAULTS = { enabled: false, gatewayUrl: 'https://email.kyesworld.com/v1/send',
   recipients: [], failureAfterSec: 90, alertDelaySec: 180, retrySec: 15, emailRetrySec: 300, sendRecovery: true };
 const REPORTER_EMAIL_RE = /^[^\s@<>(),;:"]+@[^\s@<>(),;:"]+\.[^\s@<>(),;:"]+$/;
@@ -2432,9 +2432,15 @@ app.put('/api/system/reporter/email', (req, res) => {
     fsSync.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
     if (process.platform !== 'win32') {
       try {
-        const owner = fsSync.statSync('/etc/server-watcher-reporter/reporter.env');
-        fsSync.chownSync(temp, owner.uid, owner.gid);
-      } catch (err) { if (err.code !== 'ENOENT') throw err; }
+        const serviceUser = execFileSync('systemctl', ['show', 'server-watcher-reporter', '--property=User', '--value'],
+          { encoding: 'utf8', timeout: 2000 }).trim();
+        if (serviceUser && serviceUser !== 'root' && /^[a-z_][a-z0-9_-]*$/i.test(serviceUser)) {
+          const uid = Number(execFileSync('id', ['-u', serviceUser], { encoding: 'utf8', timeout: 2000 }).trim());
+          const gid = Number(execFileSync('id', ['-g', serviceUser], { encoding: 'utf8', timeout: 2000 }).trim());
+          fsSync.chownSync(path.dirname(REPORTER_EMAIL_CONFIG_FILE), uid, gid);
+          fsSync.chownSync(temp, uid, gid);
+        }
+      } catch (err) { fsSync.rmSync(temp, { force: true }); throw new Error(`Could not set reporter email file owner: ${err.message}`); }
     }
     fsSync.renameSync(temp, REPORTER_EMAIL_CONFIG_FILE);
     fsSync.chmodSync(REPORTER_EMAIL_CONFIG_FILE, 0o600);
