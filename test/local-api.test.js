@@ -115,22 +115,28 @@ test('every request needs the per-boot token, a loopback Host and no browser Ori
 
 test('reporter email settings are per-server and never reveal the API key', async () => {
   assert.equal((await req('GET', '/api/system/reporter', { token: null })).status, 401);
-  const settings = { enabled: true, gatewayUrl: 'https://email.example/v1/send', gatewayKey: 'reporter-only-secret',
+  const gateway = { gatewayUrl: 'https://email.example/v1/send', gatewayKey: 'reporter-only-secret',
+    gatewayUpdatedAt: new Date().toISOString() };
+  const provisioned = await req('PUT', '/api/system/reporter/gateway', { body: gateway });
+  assert.equal(provisioned.status, 200);
+  assert.ok(!JSON.stringify(provisioned.json).includes(gateway.gatewayKey));
+  const settings = { enabled: true,
     recipients: ['owner@example.com'], failureAfterSec: 90, alertDelaySec: 180,
     retrySec: 15, emailRetrySec: 300, sendRecovery: true };
   const saved = await req('PUT', '/api/system/reporter/email', { body: settings });
   assert.equal(saved.status, 200);
   assert.equal(saved.json.email.keySet, true);
-  assert.ok(!JSON.stringify(saved.json).includes(settings.gatewayKey));
+  assert.ok(!JSON.stringify(saved.json).includes(gateway.gatewayKey));
   const read = await req('GET', '/api/system/reporter');
   assert.equal(read.json.email.recipients[0], 'owner@example.com');
-  assert.ok(!JSON.stringify(read.json).includes(settings.gatewayKey));
+  assert.ok(!JSON.stringify(read.json).includes(gateway.gatewayKey));
   fs.writeFileSync(path.join(root, 'reporter-status.json'), JSON.stringify({ updatedAt: new Date().toISOString(), connection: 'connected' }));
   const live = await req('GET', '/api/system/reporter');
   assert.equal(live.json.status.connection, 'connected');
   assert.ok(live.json.statusAgeSec < 10);
-  assert.equal((await req('PUT', '/api/system/reporter/email', { body: { ...settings, gatewayUrl: 'http://127.0.0.1/' } })).status, 400);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'reporter-email.json'))).gatewayKey, settings.gatewayKey);
+  assert.equal((await req('PUT', '/api/system/reporter/gateway', { body: { ...gateway, gatewayUrl: 'http://127.0.0.1/' } })).status, 400);
+  assert.equal((await req('PUT', '/api/system/reporter/email', { body: { ...settings, gatewayKey: 'browser-override' } })).status, 400);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'reporter-email.json'))).gatewayKey, gateway.gatewayKey);
 });
 
 test('the root terminal WebSocket requires the token too', async () => {

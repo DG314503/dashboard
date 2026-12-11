@@ -2393,6 +2393,44 @@ function reporterEmailSettings() {
   return { ...publicSettings, keySet: Boolean(gatewayKey) };
 }
 
+function writeReporterEmailConfig(next) {
+  fsSync.mkdirSync(path.dirname(REPORTER_EMAIL_CONFIG_FILE), { recursive: true, mode: 0o700 });
+  const temp = `${REPORTER_EMAIL_CONFIG_FILE}.${process.pid}.tmp`;
+  fsSync.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
+  if (process.platform !== 'win32') {
+    try {
+      const serviceUser = execFileSync('systemctl', ['show', 'server-watcher-reporter', '--property=User', '--value'],
+        { encoding: 'utf8', timeout: 2000 }).trim();
+      if (serviceUser && serviceUser !== 'root' && /^[a-z_][a-z0-9_-]*$/i.test(serviceUser)) {
+        const uid = Number(execFileSync('id', ['-u', serviceUser], { encoding: 'utf8', timeout: 2000 }).trim());
+        const gid = Number(execFileSync('id', ['-g', serviceUser], { encoding: 'utf8', timeout: 2000 }).trim());
+        fsSync.chownSync(path.dirname(REPORTER_EMAIL_CONFIG_FILE), uid, gid);
+        fsSync.chownSync(temp, uid, gid);
+      }
+    } catch (err) { fsSync.rmSync(temp, { force: true }); throw new Error(`Could not set reporter email file owner: ${err.message}`); }
+  }
+  fsSync.renameSync(temp, REPORTER_EMAIL_CONFIG_FILE);
+  fsSync.chmodSync(REPORTER_EMAIL_CONFIG_FILE, 0o600);
+}
+
+app.put('/api/system/reporter/gateway', (req, res) => {
+  try {
+    const input = req.body || {};
+    if (Object.keys(input).some(key => !['gatewayUrl', 'gatewayKey', 'gatewayUpdatedAt'].includes(key))) throw new Error('Unknown gateway setting.');
+    if (typeof input.gatewayUrl !== 'string' || input.gatewayUrl.length > 500) throw new Error('Invalid Email API URL.');
+    const url = new URL(input.gatewayUrl);
+    if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error('Email API URL must use HTTPS without embedded credentials.');
+    if (typeof input.gatewayKey !== 'string' || input.gatewayKey.length < 8 || input.gatewayKey.length > 500 || /[\r\n]/.test(input.gatewayKey)) throw new Error('Invalid Email API key.');
+    const updatedAt = new Date(input.gatewayUpdatedAt);
+    if (!Number.isFinite(updatedAt.getTime())) throw new Error('Invalid gateway revision.');
+    const current = (() => { try { return JSON.parse(fsSync.readFileSync(REPORTER_EMAIL_CONFIG_FILE, 'utf8')); }
+      catch (err) { if (err.code === 'ENOENT') return {}; throw err; } })();
+    writeReporterEmailConfig({ ...REPORTER_EMAIL_DEFAULTS, ...current,
+      gatewayUrl: url.toString(), gatewayKey: input.gatewayKey, gatewayUpdatedAt: updatedAt.toISOString() });
+    res.json({ keySet: true, gatewayUpdatedAt: updatedAt.toISOString() });
+  } catch (err) { res.status(400).json({ error: err.message }); }
+});
+
 app.get('/api/system/reporter', (req, res) => {
   try {
     let status = null;
@@ -2408,14 +2446,11 @@ app.get('/api/system/reporter', (req, res) => {
 app.put('/api/system/reporter/email', (req, res) => {
   try {
     const input = req.body || {};
-    const allowed = new Set([...Object.keys(REPORTER_EMAIL_DEFAULTS), 'gatewayKey', 'clearGatewayKey']);
+    const allowed = new Set(['enabled', 'recipients', 'failureAfterSec', 'alertDelaySec', 'retrySec', 'emailRetrySec', 'sendRecovery']);
     if (Object.keys(input).some(key => !allowed.has(key))) throw new Error('Unknown email setting.');
     const current = (() => { try { return JSON.parse(fsSync.readFileSync(REPORTER_EMAIL_CONFIG_FILE, 'utf8')); }
       catch (err) { if (err.code === 'ENOENT') return {}; throw err; } })();
     const next = { ...REPORTER_EMAIL_DEFAULTS, ...current, ...input };
-    delete next.clearGatewayKey;
-    if (input.clearGatewayKey === true) next.gatewayKey = '';
-    else if (!input.gatewayKey) next.gatewayKey = current.gatewayKey || '';
     if (typeof next.enabled !== 'boolean' || typeof next.sendRecovery !== 'boolean') throw new Error('Email switches must be true or false.');
     if (typeof next.gatewayUrl !== 'string' || next.gatewayUrl.length > 500) throw new Error('Invalid email API URL.');
     const url = new URL(next.gatewayUrl);
@@ -2429,23 +2464,7 @@ app.put('/api/system/reporter/email', (req, res) => {
       if (!Number.isInteger(next[key]) || next[key] < min || next[key] > max) throw new Error(`${key} must be between ${min} and ${max} seconds.`);
     }
     if (next.enabled && (!next.gatewayKey || !next.recipients.length)) throw new Error('Add an API key and recipient before enabling email.');
-    fsSync.mkdirSync(path.dirname(REPORTER_EMAIL_CONFIG_FILE), { recursive: true, mode: 0o700 });
-    const temp = `${REPORTER_EMAIL_CONFIG_FILE}.${process.pid}.tmp`;
-    fsSync.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
-    if (process.platform !== 'win32') {
-      try {
-        const serviceUser = execFileSync('systemctl', ['show', 'server-watcher-reporter', '--property=User', '--value'],
-          { encoding: 'utf8', timeout: 2000 }).trim();
-        if (serviceUser && serviceUser !== 'root' && /^[a-z_][a-z0-9_-]*$/i.test(serviceUser)) {
-          const uid = Number(execFileSync('id', ['-u', serviceUser], { encoding: 'utf8', timeout: 2000 }).trim());
-          const gid = Number(execFileSync('id', ['-g', serviceUser], { encoding: 'utf8', timeout: 2000 }).trim());
-          fsSync.chownSync(path.dirname(REPORTER_EMAIL_CONFIG_FILE), uid, gid);
-          fsSync.chownSync(temp, uid, gid);
-        }
-      } catch (err) { fsSync.rmSync(temp, { force: true }); throw new Error(`Could not set reporter email file owner: ${err.message}`); }
-    }
-    fsSync.renameSync(temp, REPORTER_EMAIL_CONFIG_FILE);
-    fsSync.chmodSync(REPORTER_EMAIL_CONFIG_FILE, 0o600);
+    writeReporterEmailConfig(next);
     res.json({ email: reporterEmailSettings() });
   } catch (err) { res.status(400).json({ error: err.message }); }
 });
