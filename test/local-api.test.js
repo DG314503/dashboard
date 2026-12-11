@@ -125,6 +125,10 @@ test('reporter email settings are per-server and never reveal the API key', asyn
   const read = await req('GET', '/api/system/reporter');
   assert.equal(read.json.email.recipients[0], 'owner@example.com');
   assert.ok(!JSON.stringify(read.json).includes(settings.gatewayKey));
+  fs.writeFileSync(path.join(root, 'reporter-status.json'), JSON.stringify({ updatedAt: new Date().toISOString(), connection: 'connected' }));
+  const live = await req('GET', '/api/system/reporter');
+  assert.equal(live.json.status.connection, 'connected');
+  assert.ok(live.json.statusAgeSec < 10);
   assert.equal((await req('PUT', '/api/system/reporter/email', { body: { ...settings, gatewayUrl: 'http://127.0.0.1/' } })).status, 400);
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'reporter-email.json'))).gatewayKey, settings.gatewayKey);
 });

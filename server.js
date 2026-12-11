@@ -2398,8 +2398,10 @@ app.get('/api/system/reporter', (req, res) => {
     let status = null;
     try { status = JSON.parse(fsSync.readFileSync(REPORTER_STATUS_FILE, 'utf8')); }
     catch (err) { if (err.code !== 'ENOENT') throw err; }
+    const statusAgeSec = status?.updatedAt ? Math.max(0, (Date.now() - Date.parse(status.updatedAt)) / 1000) : null;
     res.json({ installed: fsSync.existsSync('/etc/server-watcher-reporter/reporter.env') || Boolean(status),
-      status, email: reporterEmailSettings() });
+      status, statusAgeSec: Number.isFinite(statusAgeSec) ? Math.round(statusAgeSec) : null,
+      email: reporterEmailSettings() });
   } catch (err) { res.status(500).json({ error: `Could not read reporter settings: ${err.message}` }); }
 });
 
