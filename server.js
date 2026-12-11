@@ -2379,6 +2379,69 @@ app.put('/api/config', async (req, res) => {
 
 // ─── System ──────────────────────────────────────────────────────────────────
 
+const REPORTER_STATUS_FILE = process.env.REPORTER_STATUS_FILE || '/run/server-watcher-reporter/status.json';
+const REPORTER_EMAIL_CONFIG_FILE = process.env.REPORTER_EMAIL_CONFIG_FILE || '/etc/server-watcher-reporter/fallback.json';
+const REPORTER_EMAIL_DEFAULTS = { enabled: false, gatewayUrl: 'https://email.kyesworld.com/v1/send',
+  recipients: [], failureAfterSec: 90, alertDelaySec: 180, retrySec: 15, emailRetrySec: 300, sendRecovery: true };
+const REPORTER_EMAIL_RE = /^[^\s@<>(),;:"]+@[^\s@<>(),;:"]+\.[^\s@<>(),;:"]+$/;
+
+function reporterEmailSettings() {
+  let saved = {};
+  try { saved = JSON.parse(fsSync.readFileSync(REPORTER_EMAIL_CONFIG_FILE, 'utf8')); }
+  catch (err) { if (err.code !== 'ENOENT') throw err; }
+  const { gatewayKey, ...publicSettings } = { ...REPORTER_EMAIL_DEFAULTS, ...saved };
+  return { ...publicSettings, keySet: Boolean(gatewayKey) };
+}
+
+app.get('/api/system/reporter', (req, res) => {
+  try {
+    let status = null;
+    try { status = JSON.parse(fsSync.readFileSync(REPORTER_STATUS_FILE, 'utf8')); }
+    catch (err) { if (err.code !== 'ENOENT') throw err; }
+    res.json({ installed: fsSync.existsSync('/etc/server-watcher-reporter/reporter.env') || Boolean(status),
+      status, email: reporterEmailSettings() });
+  } catch (err) { res.status(500).json({ error: `Could not read reporter settings: ${err.message}` }); }
+});
+
+app.put('/api/system/reporter/email', (req, res) => {
+  try {
+    const input = req.body || {};
+    const allowed = new Set([...Object.keys(REPORTER_EMAIL_DEFAULTS), 'gatewayKey', 'clearGatewayKey']);
+    if (Object.keys(input).some(key => !allowed.has(key))) throw new Error('Unknown email setting.');
+    const current = (() => { try { return JSON.parse(fsSync.readFileSync(REPORTER_EMAIL_CONFIG_FILE, 'utf8')); }
+      catch (err) { if (err.code === 'ENOENT') return {}; throw err; } })();
+    const next = { ...REPORTER_EMAIL_DEFAULTS, ...current, ...input };
+    delete next.clearGatewayKey;
+    if (input.clearGatewayKey === true) next.gatewayKey = '';
+    else if (!input.gatewayKey) next.gatewayKey = current.gatewayKey || '';
+    if (typeof next.enabled !== 'boolean' || typeof next.sendRecovery !== 'boolean') throw new Error('Email switches must be true or false.');
+    if (typeof next.gatewayUrl !== 'string' || next.gatewayUrl.length > 500) throw new Error('Invalid email API URL.');
+    const url = new URL(next.gatewayUrl);
+    if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error('Email API URL must use HTTPS without embedded credentials.');
+    if (typeof next.gatewayKey !== 'string' || next.gatewayKey.length > 500) throw new Error('Invalid email API key.');
+    if (!Array.isArray(next.recipients) || next.recipients.length > 20 ||
+        next.recipients.some(item => typeof item !== 'string' || item.length > 254 || !REPORTER_EMAIL_RE.test(item))) throw new Error('Enter up to 20 valid recipient addresses.');
+    next.recipients = [...new Set(next.recipients.map(item => item.trim().toLowerCase()))];
+    for (const [key, min, max] of [['failureAfterSec', 30, 3600], ['alertDelaySec', 30, 86400],
+      ['retrySec', 15, 300], ['emailRetrySec', 60, 3600]]) {
+      if (!Number.isInteger(next[key]) || next[key] < min || next[key] > max) throw new Error(`${key} must be between ${min} and ${max} seconds.`);
+    }
+    if (next.enabled && (!next.gatewayKey || !next.recipients.length)) throw new Error('Add an API key and recipient before enabling email.');
+    fsSync.mkdirSync(path.dirname(REPORTER_EMAIL_CONFIG_FILE), { recursive: true, mode: 0o700 });
+    const temp = `${REPORTER_EMAIL_CONFIG_FILE}.${process.pid}.tmp`;
+    fsSync.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
+    if (process.platform !== 'win32') {
+      try {
+        const owner = fsSync.statSync('/etc/server-watcher-reporter/reporter.env');
+        fsSync.chownSync(temp, owner.uid, owner.gid);
+      } catch (err) { if (err.code !== 'ENOENT') throw err; }
+    }
+    fsSync.renameSync(temp, REPORTER_EMAIL_CONFIG_FILE);
+    fsSync.chmodSync(REPORTER_EMAIL_CONFIG_FILE, 0o600);
+    res.json({ email: reporterEmailSettings() });
+  } catch (err) { res.status(400).json({ error: err.message }); }
+});
+
 app.get('/api/system', async (req, res) => {
   const results = await Promise.allSettled([
     execCmd('df -BM /'),

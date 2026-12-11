@@ -88,7 +88,9 @@ before(async () => {
       custom: { name: 'my-web-data' }, alias: { name: 'my-web-data' }, exclusive: { name: 'my-exclusive-data' } },
   }));
   port = await freePort();
-  api = await startApi(root, port, { AGENT_LOCAL_TOKEN: TOKEN });
+  api = await startApi(root, port, { AGENT_LOCAL_TOKEN: TOKEN,
+    REPORTER_STATUS_FILE: path.join(root, 'reporter-status.json'),
+    REPORTER_EMAIL_CONFIG_FILE: path.join(root, 'reporter-email.json') });
 });
 
 after(() => {
@@ -109,6 +111,22 @@ test('every request needs the per-boot token, a loopback Host and no browser Ori
   assert.equal((await req('POST', '/api/system/prune', { token: null })).status, 401, 'no unauthenticated side effects');
   assert.ok(!calls().some(c => c.startsWith('system prune')));
   assert.equal((await req('GET', '/api/services')).status, 200);
+});
+
+test('reporter email settings are per-server and never reveal the API key', async () => {
+  assert.equal((await req('GET', '/api/system/reporter', { token: null })).status, 401);
+  const settings = { enabled: true, gatewayUrl: 'https://email.example/v1/send', gatewayKey: 'reporter-only-secret',
+    recipients: ['owner@example.com'], failureAfterSec: 90, alertDelaySec: 180,
+    retrySec: 15, emailRetrySec: 300, sendRecovery: true };
+  const saved = await req('PUT', '/api/system/reporter/email', { body: settings });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.json.email.keySet, true);
+  assert.ok(!JSON.stringify(saved.json).includes(settings.gatewayKey));
+  const read = await req('GET', '/api/system/reporter');
+  assert.equal(read.json.email.recipients[0], 'owner@example.com');
+  assert.ok(!JSON.stringify(read.json).includes(settings.gatewayKey));
+  assert.equal((await req('PUT', '/api/system/reporter/email', { body: { ...settings, gatewayUrl: 'http://127.0.0.1/' } })).status, 400);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'reporter-email.json'))).gatewayKey, settings.gatewayKey);
 });
 
 test('the root terminal WebSocket requires the token too', async () => {
