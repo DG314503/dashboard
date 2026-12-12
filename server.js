@@ -1,7 +1,7 @@
 const express = require('express');
 const net = require('net');
 const crypto = require('crypto');
-const { exec, spawn } = require('child_process');
+const { exec, spawn, execFileSync } = require('child_process');
 const fsSync = require('fs');
 const fs = fsSync.promises;
 const path = require('path');
@@ -735,16 +735,18 @@ async function appendCaddyBlock(block) {
   return true;
 }
 
-async function listDockerContainers() {
+async function queryDockerContainers() {
   try {
     const { stdout } = await execCmd(`${DOCKER} ps -a --no-trunc --format "{{json .}}"`);
-    return stdout.trim().split('\n')
-      .filter(l => l.trim())
-      .map(l => { try { return JSON.parse(l); } catch { return null; } })
-      .filter(Boolean);
-  } catch {
-    return [];
+    const containers = stdout.trim().split('\n').filter(l => l.trim()).map(l => JSON.parse(l));
+    return { available: true, containers, error: null };
+  } catch (err) {
+    return { available: false, containers: [], error: String(err.message || 'Docker container listing failed.').slice(0, 200) };
   }
+}
+
+async function listDockerContainers() {
+  return (await queryDockerContainers()).containers;
 }
 
 // Probe whether the docker daemon is actually reachable on this host. We use
@@ -1553,6 +1555,20 @@ app.get('/api/docker/status', async (req, res) => {
   res.json(await getDockerStatus());
 });
 
+// Read-only inventory for Status Watch. Include containers from every Compose
+// project, not just services in the selected main compose file.
+app.get('/api/docker/containers', async (req, res) => {
+  const { available, error, containers } = await queryDockerContainers();
+  res.json({ available, error,
+    containers: containers.slice(0, 300).map(c => {
+      const labels = labelsObject(c.Labels);
+      return { name: containerNames(c)[0] || '', status: getContainerStatus(c),
+        project: labels['com.docker.compose.project'] || null,
+        service: labels['com.docker.compose.service'] || null,
+        image: c.Image || null };
+    }).filter(c => c.name) });
+});
+
 // GET /api/services/diagnose — debugging endpoint. Returns the raw container
 // list AND, for every compose service, exactly which container matched it
 // (or didn't) and why. Use when the dashboard shows wrong states:
@@ -2165,6 +2181,41 @@ app.get('/api/caddy', async (req, res) => {
   }
 });
 
+app.get('/api/caddy/status', async (req, res) => {
+  const [docker, content] = await Promise.all([
+    queryDockerContainers(), readTextIfExists(CADDYFILE, ''),
+  ]);
+  const caddy = docker.containers.filter(c => {
+    const labels = labelsObject(c.Labels);
+    return labels['com.docker.compose.service'] === 'caddy'
+      || containerNames(c).some(name => /^caddy(?:[-_]|$)/i.test(name))
+      || /(?:^|\/)caddy(?::|@|$)/i.test(String(c.Image || ''));
+  });
+  const sites = parseCaddyBlocks(content).map(block => block.title).slice(0, 100);
+  const dockerCaddyStatus = caddy.length ? aggregateContainerStatus(caddy) : null;
+  if (dockerCaddyStatus === 'running') return res.json({ source: 'docker', status: 'running',
+    configured: Boolean(content.trim()), sites, containerNames: caddy.flatMap(containerNames).slice(0, 20) });
+
+  let hostStatus = null;
+  try {
+    const { stdout } = await execCmd('systemctl show caddy --property=LoadState --property=ActiveState --no-pager', 5000);
+    const props = Object.fromEntries(stdout.trim().split(/\r?\n/).map(line => line.split('=', 2)));
+    if (props.LoadState && props.LoadState !== 'not-found') {
+      hostStatus = props.ActiveState === 'active' ? 'running'
+        : ['inactive', 'failed'].includes(props.ActiveState) ? 'stopped' : 'unknown';
+    }
+  } catch { /* A containerized agent may not have access to host systemd. */ }
+  if (hostStatus === 'running') return res.json({ source: 'systemd', status: 'running',
+    configured: Boolean(content.trim()), sites, containerNames: [] });
+  if (dockerCaddyStatus) return res.json({ source: 'docker', status: dockerCaddyStatus,
+    configured: Boolean(content.trim()), sites, containerNames: caddy.flatMap(containerNames).slice(0, 20) });
+  if (hostStatus) return res.json({ source: 'systemd', status: hostStatus,
+    configured: Boolean(content.trim()), sites, containerNames: [] });
+  res.json({ source: content.trim() ? 'configuration' : docker.available ? 'none' : 'unverified',
+    status: content.trim() || !docker.available ? 'unknown' : 'not detected',
+    configured: Boolean(content.trim()), sites, containerNames: [] });
+});
+
 app.put('/api/caddy', async (req, res) => {
   const { content } = req.body;
   try {
@@ -2327,6 +2378,96 @@ app.put('/api/config', async (req, res) => {
 });
 
 // ─── System ──────────────────────────────────────────────────────────────────
+
+const REPORTER_STATUS_FILE = process.env.REPORTER_STATUS_FILE || '/run/server-watcher-reporter/status.json';
+const REPORTER_EMAIL_CONFIG_FILE = process.env.REPORTER_EMAIL_CONFIG_FILE || '/var/lib/server-watcher-reporter/fallback.json';
+const REPORTER_EMAIL_DEFAULTS = { enabled: false, gatewayUrl: 'https://email.kyesworld.com/v1/send',
+  recipients: [], failureAfterSec: 90, alertDelaySec: 180, retrySec: 15, emailRetrySec: 300, sendRecovery: true };
+const REPORTER_EMAIL_RE = /^[^\s@<>(),;:"]+@[^\s@<>(),;:"]+\.[^\s@<>(),;:"]+$/;
+
+function reporterEmailSettings() {
+  let saved = {};
+  try { saved = JSON.parse(fsSync.readFileSync(REPORTER_EMAIL_CONFIG_FILE, 'utf8')); }
+  catch (err) { if (err.code !== 'ENOENT') throw err; }
+  const { gatewayKey, ...publicSettings } = { ...REPORTER_EMAIL_DEFAULTS, ...saved };
+  return { ...publicSettings, keySet: Boolean(gatewayKey) };
+}
+
+function writeReporterEmailConfig(next) {
+  fsSync.mkdirSync(path.dirname(REPORTER_EMAIL_CONFIG_FILE), { recursive: true, mode: 0o700 });
+  const temp = `${REPORTER_EMAIL_CONFIG_FILE}.${process.pid}.tmp`;
+  fsSync.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
+  if (process.platform !== 'win32') {
+    try {
+      const serviceUser = execFileSync('systemctl', ['show', 'server-watcher-reporter', '--property=User', '--value'],
+        { encoding: 'utf8', timeout: 2000 }).trim();
+      if (serviceUser && serviceUser !== 'root' && /^[a-z_][a-z0-9_-]*$/i.test(serviceUser)) {
+        const uid = Number(execFileSync('id', ['-u', serviceUser], { encoding: 'utf8', timeout: 2000 }).trim());
+        const gid = Number(execFileSync('id', ['-g', serviceUser], { encoding: 'utf8', timeout: 2000 }).trim());
+        fsSync.chownSync(path.dirname(REPORTER_EMAIL_CONFIG_FILE), uid, gid);
+        fsSync.chownSync(temp, uid, gid);
+      }
+    } catch (err) { fsSync.rmSync(temp, { force: true }); throw new Error(`Could not set reporter email file owner: ${err.message}`); }
+  }
+  fsSync.renameSync(temp, REPORTER_EMAIL_CONFIG_FILE);
+  fsSync.chmodSync(REPORTER_EMAIL_CONFIG_FILE, 0o600);
+}
+
+app.put('/api/system/reporter/gateway', (req, res) => {
+  try {
+    const input = req.body || {};
+    if (Object.keys(input).some(key => !['gatewayUrl', 'gatewayKey', 'gatewayUpdatedAt'].includes(key))) throw new Error('Unknown gateway setting.');
+    if (typeof input.gatewayUrl !== 'string' || input.gatewayUrl.length > 500) throw new Error('Invalid Email API URL.');
+    const url = new URL(input.gatewayUrl);
+    if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error('Email API URL must use HTTPS without embedded credentials.');
+    if (typeof input.gatewayKey !== 'string' || input.gatewayKey.length < 8 || input.gatewayKey.length > 500 || /[\r\n]/.test(input.gatewayKey)) throw new Error('Invalid Email API key.');
+    const updatedAt = new Date(input.gatewayUpdatedAt);
+    if (!Number.isFinite(updatedAt.getTime())) throw new Error('Invalid gateway revision.');
+    const current = (() => { try { return JSON.parse(fsSync.readFileSync(REPORTER_EMAIL_CONFIG_FILE, 'utf8')); }
+      catch (err) { if (err.code === 'ENOENT') return {}; throw err; } })();
+    writeReporterEmailConfig({ ...REPORTER_EMAIL_DEFAULTS, ...current,
+      gatewayUrl: url.toString(), gatewayKey: input.gatewayKey, gatewayUpdatedAt: updatedAt.toISOString() });
+    res.json({ keySet: true, gatewayUpdatedAt: updatedAt.toISOString() });
+  } catch (err) { res.status(400).json({ error: err.message }); }
+});
+
+app.get('/api/system/reporter', (req, res) => {
+  try {
+    let status = null;
+    try { status = JSON.parse(fsSync.readFileSync(REPORTER_STATUS_FILE, 'utf8')); }
+    catch (err) { if (err.code !== 'ENOENT') throw err; }
+    const statusAgeSec = status?.updatedAt ? Math.max(0, (Date.now() - Date.parse(status.updatedAt)) / 1000) : null;
+    res.json({ installed: fsSync.existsSync('/etc/server-watcher-reporter/reporter.env') || Boolean(status),
+      status, statusAgeSec: Number.isFinite(statusAgeSec) ? Math.round(statusAgeSec) : null,
+      email: reporterEmailSettings() });
+  } catch (err) { res.status(500).json({ error: `Could not read reporter settings: ${err.message}` }); }
+});
+
+app.put('/api/system/reporter/email', (req, res) => {
+  try {
+    const input = req.body || {};
+    const allowed = new Set(['enabled', 'recipients', 'failureAfterSec', 'alertDelaySec', 'retrySec', 'emailRetrySec', 'sendRecovery']);
+    if (Object.keys(input).some(key => !allowed.has(key))) throw new Error('Unknown email setting.');
+    const current = (() => { try { return JSON.parse(fsSync.readFileSync(REPORTER_EMAIL_CONFIG_FILE, 'utf8')); }
+      catch (err) { if (err.code === 'ENOENT') return {}; throw err; } })();
+    const next = { ...REPORTER_EMAIL_DEFAULTS, ...current, ...input };
+    if (typeof next.enabled !== 'boolean' || typeof next.sendRecovery !== 'boolean') throw new Error('Email switches must be true or false.');
+    if (typeof next.gatewayUrl !== 'string' || next.gatewayUrl.length > 500) throw new Error('Invalid email API URL.');
+    const url = new URL(next.gatewayUrl);
+    if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error('Email API URL must use HTTPS without embedded credentials.');
+    if (typeof next.gatewayKey !== 'string' || next.gatewayKey.length > 500) throw new Error('Invalid email API key.');
+    if (!Array.isArray(next.recipients) || next.recipients.length > 20 ||
+        next.recipients.some(item => typeof item !== 'string' || item.length > 254 || !REPORTER_EMAIL_RE.test(item))) throw new Error('Enter up to 20 valid recipient addresses.');
+    next.recipients = [...new Set(next.recipients.map(item => item.trim().toLowerCase()))];
+    for (const [key, min, max] of [['failureAfterSec', 30, 3600], ['alertDelaySec', 30, 86400],
+      ['retrySec', 15, 300], ['emailRetrySec', 60, 3600]]) {
+      if (!Number.isInteger(next[key]) || next[key] < min || next[key] > max) throw new Error(`${key} must be between ${min} and ${max} seconds.`);
+    }
+    if (next.enabled && (!next.gatewayKey || !next.recipients.length)) throw new Error('Add an API key and recipient before enabling email.');
+    writeReporterEmailConfig(next);
+    res.json({ email: reporterEmailSettings() });
+  } catch (err) { res.status(400).json({ error: err.message }); }
+});
 
 app.get('/api/system', async (req, res) => {
   const results = await Promise.allSettled([
@@ -2869,6 +3010,9 @@ transferHooks = require('./transfer-agent').register(app, {
 
 // ─── Backup & restore (driven only by the hub, scoped per dashboard link) ────
 require('./backup-agent').register(app, { DOCKER, execCmd, shQuote });
+
+// ─── Networking: firewall rules, listening ports, interfaces ─────────────────
+require('./network').register(app, { DOCKER, execCmd });
 
 // Unknown routes: JSON 404 (no SPA fallback — this API has no UI).
 app.use((req, res) => res.status(404).json({ success: false, error: 'Not found.' }));

@@ -88,7 +88,9 @@ before(async () => {
       custom: { name: 'my-web-data' }, alias: { name: 'my-web-data' }, exclusive: { name: 'my-exclusive-data' } },
   }));
   port = await freePort();
-  api = await startApi(root, port, { AGENT_LOCAL_TOKEN: TOKEN });
+  api = await startApi(root, port, { AGENT_LOCAL_TOKEN: TOKEN,
+    REPORTER_STATUS_FILE: path.join(root, 'reporter-status.json'),
+    REPORTER_EMAIL_CONFIG_FILE: path.join(root, 'reporter-email.json') });
 });
 
 after(() => {
@@ -109,6 +111,32 @@ test('every request needs the per-boot token, a loopback Host and no browser Ori
   assert.equal((await req('POST', '/api/system/prune', { token: null })).status, 401, 'no unauthenticated side effects');
   assert.ok(!calls().some(c => c.startsWith('system prune')));
   assert.equal((await req('GET', '/api/services')).status, 200);
+});
+
+test('reporter email settings are per-server and never reveal the API key', async () => {
+  assert.equal((await req('GET', '/api/system/reporter', { token: null })).status, 401);
+  const gateway = { gatewayUrl: 'https://email.example/v1/send', gatewayKey: 'reporter-only-secret',
+    gatewayUpdatedAt: new Date().toISOString() };
+  const provisioned = await req('PUT', '/api/system/reporter/gateway', { body: gateway });
+  assert.equal(provisioned.status, 200);
+  assert.ok(!JSON.stringify(provisioned.json).includes(gateway.gatewayKey));
+  const settings = { enabled: true,
+    recipients: ['owner@example.com'], failureAfterSec: 90, alertDelaySec: 180,
+    retrySec: 15, emailRetrySec: 300, sendRecovery: true };
+  const saved = await req('PUT', '/api/system/reporter/email', { body: settings });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.json.email.keySet, true);
+  assert.ok(!JSON.stringify(saved.json).includes(gateway.gatewayKey));
+  const read = await req('GET', '/api/system/reporter');
+  assert.equal(read.json.email.recipients[0], 'owner@example.com');
+  assert.ok(!JSON.stringify(read.json).includes(gateway.gatewayKey));
+  fs.writeFileSync(path.join(root, 'reporter-status.json'), JSON.stringify({ updatedAt: new Date().toISOString(), connection: 'connected' }));
+  const live = await req('GET', '/api/system/reporter');
+  assert.equal(live.json.status.connection, 'connected');
+  assert.ok(live.json.statusAgeSec < 10);
+  assert.equal((await req('PUT', '/api/system/reporter/gateway', { body: { ...gateway, gatewayUrl: 'http://127.0.0.1/' } })).status, 400);
+  assert.equal((await req('PUT', '/api/system/reporter/email', { body: { ...settings, gatewayKey: 'browser-override' } })).status, 400);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'reporter-email.json'))).gatewayKey, gateway.gatewayKey);
 });
 
 test('the root terminal WebSocket requires the token too', async () => {
@@ -172,6 +200,25 @@ test("another compose project's container is never attributed to this service", 
   assert.equal(web.success, true);
   assert.equal(web.service, 'web');
   assert.equal(web.containerId, 'c'.repeat(64));
+});
+
+test('Status Watch discovers containers from all projects and Caddy', async () => {
+  writeState({ containers: [
+    ctr('1'.repeat(64), 'proj-test-caddy-1', 'proj-test', 'caddy', 'running'),
+    ctr('2'.repeat(64), 'otherproj-api-1', 'otherproj', 'api', 'exited'),
+  ], volumes: {}, networks: ['bridge'] });
+  fs.writeFileSync(path.join(root, 'server', 'Caddyfile'), 'example.test {\n  reverse_proxy localhost:3000\n}\n');
+  const docker = await req('GET', '/api/docker/containers');
+  assert.equal(docker.status, 200);
+  assert.equal(docker.json.available, true);
+  assert.deepEqual(docker.json.containers.map(c => [c.project, c.service, c.status]), [
+    ['proj-test', 'caddy', 'running'], ['otherproj', 'api', 'stopped'],
+  ]);
+  const caddy = await req('GET', '/api/caddy/status');
+  assert.equal(caddy.status, 200);
+  assert.equal(caddy.json.source, 'docker');
+  assert.equal(caddy.json.status, 'running');
+  assert.deepEqual(caddy.json.sites, ['example.test']);
 });
 
 test('concurrent stats requests share one docker invocation', async () => {
