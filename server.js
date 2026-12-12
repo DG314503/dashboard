@@ -3011,6 +3011,9 @@ transferHooks = require('./transfer-agent').register(app, {
 // ─── Backup & restore (driven only by the hub, scoped per dashboard link) ────
 require('./backup-agent').register(app, { DOCKER, execCmd, shQuote });
 
+// ─── Networking: firewall rules, listening ports, interfaces ─────────────────
+require('./network').register(app, { DOCKER, execCmd });
+
 // Unknown routes: JSON 404 (no SPA fallback — this API has no UI).
 app.use((req, res) => res.status(404).json({ success: false, error: 'Not found.' }));
 

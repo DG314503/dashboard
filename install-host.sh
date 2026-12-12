@@ -267,7 +267,7 @@ verify_sources() {
   for f in "${FILES[@]}"; do
     [[ "$f" =~ ^[A-Za-z0-9._-]+$ ]] || die "unexpected path in SHA256SUMS: $f"
   done
-  for f in tunnel.js server.js link.js transfer-agent.js check.js package.json package-lock.json \
+  for f in tunnel.js server.js link.js transfer-agent.js check.js network.js package.json package-lock.json \
            backup-agent.js backup-cron.js backup-engine.js backup-fs.js backup-model.js backup-receiver.js \
            backup-runner.js backup-scheduler.js backup-store.js; do
     printf '%s\n' "${FILES[@]}" | grep -qx "$f" || die "SHA256SUMS does not cover required file $f"
