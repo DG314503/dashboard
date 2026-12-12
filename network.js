@@ -34,6 +34,8 @@ const SS_CMD = commandSpec(process.env.AGENT_SS_CMD, 'ss');
 const IP_CMD = commandSpec(process.env.AGENT_IP_CMD, 'ip');
 const NFT_CMD = commandSpec(process.env.AGENT_NFT_CMD, 'nft');
 const UFW_CMD = commandSpec(process.env.AGENT_UFW_CMD, 'ufw');
+const IPT_SAVE_CMD = commandSpec(process.env.AGENT_IPTABLES_SAVE_CMD, 'iptables-save');
+const IP6T_SAVE_CMD = commandSpec(process.env.AGENT_IP6TABLES_SAVE_CMD, 'ip6tables-save');
 const SERVICE_DIRS = (process.env.AGENT_FIREWALLD_SERVICE_DIRS || '/usr/lib/firewalld/services:/etc/firewalld/services')
   .split(path.delimiter).filter(Boolean);
 
@@ -284,6 +286,699 @@ function nftFiltersInput(text) {
   return filtering;
 }
 
+// ─── iptables / nftables rulesets (read-only) ───────────────────────────────
+//
+// When firewalld is not in charge, the agent reads the kernel's rules itself
+// (`nft -j list ruleset`, `iptables-save`, `ip6tables-save`) into one model:
+// chains of rules, each a list of conditions and a verdict. A port's verdict
+// comes from walking the input-hook chains for the first packet of a new
+// connection from an ordinary internet address. Conditions the model does not
+// understand are followed both ways; if the two paths disagree the answer is
+// "unknown", never a guess.
+
+const PROTO_NUM = { 1: 'icmp', 2: 'igmp', 6: 'tcp', 17: 'udp', 33: 'dccp', 47: 'gre', 50: 'esp', 51: 'ah', 58: 'ipv6-icmp', 132: 'sctp', 136: 'udplite' };
+const L4_PROTOS = new Set(['tcp', 'udp', 'sctp', 'dccp', 'udplite', 'icmp', 'icmpv6', 'ipv6-icmp', 'igmp', 'esp', 'ah', 'comp', 'gre']);
+const PORT_NAMES = { ssh: 22, smtp: 25, domain: 53, http: 80, pop3: 110, imap: 143, https: 443, submissions: 465, submission: 587, imaps: 993, pop3s: 995, ntp: 123 };
+
+function protoName(v) {
+  const s = String(v).toLowerCase();
+  if (/^\d+$/.test(s)) return PROTO_NUM[s] || s;
+  if (s === 'icmpv6' || s === 'icmp6') return 'ipv6-icmp';
+  return s;
+}
+
+function ipBig(addr, fam) {
+  if (fam === 4) return addr.split('.').reduce((n, o) => (n << 8n) + BigInt(Number(o)), 0n);
+  let a = addr;
+  const v4 = a.match(/(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4) {
+    const n = ipBig(v4[1], 4);
+    a = `${a.slice(0, -v4[1].length)}${(n >> 16n).toString(16)}:${(n & 0xffffn).toString(16)}`;
+  }
+  const dbl = a.indexOf('::');
+  let groups;
+  if (dbl === -1) groups = a.split(':');
+  else {
+    const head = a.slice(0, dbl) ? a.slice(0, dbl).split(':') : [];
+    const tail = a.slice(dbl + 2) ? a.slice(dbl + 2).split(':') : [];
+    groups = [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), ...tail];
+  }
+  return groups.reduce((n, g) => (n << 16n) + BigInt(parseInt(g || '0', 16)), 0n);
+}
+
+// An address, CIDR or nft prefix/range → { family, lo, hi, text } (BigInt bounds).
+function addrRange(v) {
+  if (v && typeof v === 'object') {
+    if (v.prefix) return addrRange(`${v.prefix.addr}/${v.prefix.len}`);
+    if (Array.isArray(v.range)) {
+      const a = addrRange(v.range[0]);
+      const b = addrRange(v.range[1]);
+      return a && b && a.family === b.family ? { family: a.family, lo: a.lo, hi: b.hi, text: `${a.text}-${b.text}` } : null;
+    }
+    return null;
+  }
+  const text = String(v ?? '').trim();
+  const [rawAddr, len, extra] = text.split('/');
+  const addr = rawAddr.replace(/%.*$/, '');
+  const fam = net.isIP(addr);
+  if (!fam || extra !== undefined) return null;
+  const bits = fam === 4 ? 32 : 128;
+  const prefix = len === undefined ? bits : (/^\d{1,3}$/.test(len) ? Number(len) : NaN);
+  if (!(prefix >= 0 && prefix <= bits)) return null;
+  const host = (1n << BigInt(bits - prefix)) - 1n;
+  const lo = ipBig(addr, fam) & ~host;
+  return { family: fam === 4 ? 'ipv4' : 'ipv6', lo, hi: lo | host, text: len === undefined || prefix === bits ? addr : `${addr}/${prefix}` };
+}
+
+const LOOPBACK4 = { family: 'ipv4', lo: 127n << 24n, hi: (128n << 24n) - 1n };
+const LOOPBACK6 = { family: 'ipv6', lo: 1n, hi: 1n };
+const rangeWithin = (inner, outer) => inner.family === outer.family && outer.lo <= inner.lo && inner.hi <= outer.hi;
+const ifMatch = (pattern, name) => {
+  const p = String(pattern);
+  return p.endsWith('*') ? String(name).startsWith(p.slice(0, -1)) : p === name;
+};
+
+function portValue(v) {
+  if (typeof v === 'number') return v;
+  const s = String(v).trim().toLowerCase();
+  if (/^\d{1,5}$/.test(s)) return Number(s);
+  return PORT_NAMES[s] ?? null;
+}
+
+// "22", "8000:8100", "80,443,8000:8100", or nft values → [[lo, hi]], or null.
+function portRanges(values) {
+  const out = [];
+  for (const v of values) {
+    if (v && typeof v === 'object' && Array.isArray(v.range)) {
+      const a = portValue(v.range[0]);
+      const b = portValue(v.range[1]);
+      if (a == null || b == null) return null;
+      out.push([a, b]);
+      continue;
+    }
+    for (const part of String(v).split(',')) {
+      const [x, y] = part.split(/[:-]/);
+      const a = portValue(x);
+      const b = y === undefined ? a : portValue(y);
+      if (a == null || b == null) return null;
+      out.push([a, b]);
+    }
+  }
+  return out;
+}
+
+// Does one condition hold for `pkt`? true | false | 'unknown' | 'rate'.
+// pkt: { family, proto, port, iface, localAddrs: [range], source: null | range | { set } }
+// A null source is an ordinary internet client: not in any listed range or set.
+function condValue(c, pkt) {
+  if (c.family && c.family !== pkt.family) return false;
+  switch (c.k) {
+    case 'iif': return c.neg !== c.values.some(v => ifMatch(v, pkt.iface));
+    case 'family': return c.neg !== c.values.includes(pkt.family);
+    case 'l4proto': return c.neg !== c.values.some(v => v === 'all' || v === pkt.proto);
+    case 'l4implied': return c.proto === pkt.proto ? 'unknown' : false;
+    case 'dport':
+    case 'sport': {
+      if (c.proto && c.proto !== 'th' && c.proto !== pkt.proto) return false;
+      if (c.k === 'sport') return c.neg; // clients connect from ephemeral ports
+      if (!c.ranges) return 'unknown';
+      return c.neg !== c.ranges.some(([a, b]) => pkt.port >= a && pkt.port <= b);
+    }
+    case 'saddr': {
+      let m = false;
+      if (pkt.source && pkt.source.set) m = (c.sets || []).includes(pkt.source.set);
+      else if (pkt.source) m = (c.ranges || []).some(r => rangeWithin(pkt.source, r));
+      return c.neg !== m;
+    }
+    case 'daddr': {
+      if (c.sets) return 'unknown';
+      const mine = pkt.localAddrs.filter(a => a.family === pkt.family);
+      if (!mine.length || !c.ranges) return 'unknown';
+      return c.neg !== mine.some(a => c.ranges.some(r => rangeWithin(a, r)));
+    }
+    case 'ct': return c.neg !== c.values.includes('new');
+    case 'addrtype': return c.neg !== c.values.includes('local');
+    case 'srctype': return c.neg !== c.values.includes('unicast');
+    case 'pkttype': return c.neg !== c.values.some(v => v === 'host' || v === 'unicast');
+    case 'syn': return c.proto && c.proto !== pkt.proto ? false : !c.neg;
+    case 'frag': return c.neg;
+    case 'rate': return 'rate';
+    default: return 'unknown';
+  }
+}
+
+function ruleMatch(rule, pkt) {
+  let unknown = false;
+  for (const c of rule.conds) {
+    const v = condValue(c, pkt);
+    if (v === false) return false;
+    // Rate limits and "recent" lists: ordinary traffic stays under them, so a
+    // limited accept still accepts and a limited drop/jump does not fire.
+    if (v === 'rate') { if (rule.verdict.kind !== 'accept') return false; continue; }
+    if (v === 'unknown') unknown = true;
+  }
+  return unknown ? 'unknown' : true;
+}
+
+const chainKey = (family, table, name) => `${family}|${table}|${name}`;
+const MAX_OUTCOMES = 256;
+
+// Outcomes of running `chain` from rule `start`: { v: accept|drop|end|unknown, chain, rule, doubt }.
+// 'end' means the chain returned (fell off its end or hit `return`).
+function runChain(model, chain, pkt, start = 0, depth = 0) {
+  if (depth > 40 || ++pkt.steps.n > 20000) return [{ v: 'unknown', chain, rule: null }];
+  for (let i = start; i < chain.rules.length; i++) {
+    const rule = chain.rules[i];
+    if (rule.verdict.kind === 'none') continue; // logging, counters, marks: never decide
+    const m = ruleMatch(rule, pkt);
+    if (m === false) continue;
+    const taken = applyVerdict(model, chain, i, pkt, depth, rule.verdict);
+    if (m === true) return taken;
+    const skipped = runChain(model, chain, pkt, i + 1, depth);
+    const doubt = { chain, rule };
+    const all = [...taken, ...skipped].map(o => (o.doubt ? o : { ...o, doubt }));
+    return all.length > MAX_OUTCOMES ? [{ v: 'unknown', chain, rule: null, doubt }] : all;
+  }
+  return [{ v: 'end', chain, rule: null }];
+}
+
+function applyVerdict(model, chain, i, pkt, depth, vd) {
+  const rule = chain.rules[i];
+  switch (vd.kind) {
+    case 'accept': return [{ v: 'accept', chain, rule }];
+    case 'drop':
+    case 'reject': return [{ v: 'drop', chain, rule }];
+    case 'return': return [{ v: 'end', chain, rule }];
+    case 'none': return runChain(model, chain, pkt, i + 1, depth);
+    case 'jump':
+    case 'goto': {
+      const target = model.chains.get(chainKey(chain.family, chain.table, vd.target));
+      if (!target) return [{ v: 'unknown', chain, rule, doubt: { chain, rule } }];
+      const sub = runChain(model, target, pkt, 0, depth + 1);
+      // Remember the jumps taken, to name the rule that picked this port.
+      const out = sub.filter(o => o.v !== 'end').map(o => ({ ...o, path: [{ chain, rule }, ...(o.path || [])] }));
+      if (out.length < sub.length) {
+        if (vd.kind === 'jump') out.push(...runChain(model, chain, pkt, i + 1, depth));
+        else out.push({ v: 'end', chain, rule: null });
+      }
+      return out;
+    }
+    case 'vmap': {
+      for (const e of vd.entries) {
+        const m = condValue(e.cond, pkt);
+        if (m === true) return applyVerdict(model, chain, i, pkt, depth, e.verdict);
+        if (m !== false) return [{ v: 'unknown', chain, rule, doubt: { chain, rule } }];
+      }
+      return runChain(model, chain, pkt, i + 1, depth);
+    }
+    default: return [{ v: 'unknown', chain, rule, doubt: { chain, rule } }];
+  }
+}
+
+const appliesTo = (chainFamily, family) => chainFamily === 'inet' || (chainFamily === 'ip' ? family === 'ipv4' : chainFamily === 'ip6' && family === 'ipv6');
+const isPortRule = rule => Boolean(rule && rule.conds.some(c => c.k === 'dport' && !c.neg));
+// The rule to show for an outcome: the deciding rule if it names a port,
+// else the last port-specific jump that led to it (ufw's per-port chains).
+const portEntry = o => (isPortRule(o.rule) ? o : [...(o.path || [])].reverse().find(p => isPortRule(p.rule)) || null);
+
+function describe(o) {
+  if (!o) return null;
+  return {
+    chain: o.chain ? o.chain.name : null,
+    table: o.chain ? o.chain.table : null,
+    family: o.chain ? o.chain.family : null,
+    origin: o.chain ? o.chain.origin : null,
+    rule: o.rule ? o.rule.text : null,
+    ...(o.policy ? { policy: o.chain.policy } : {}),
+  };
+}
+
+// The first packet of a new connection through every input-hook chain, in
+// priority order: a drop anywhere is final, an accept moves on to the next chain.
+function evaluatePacket(model, pkt) {
+  let doubt = null;
+  let accepted = null;
+  let score = -1;
+  for (const chain of model.inputChains) {
+    if (!appliesTo(chain.family, pkt.family)) continue;
+    const outs = runChain(model, chain, { ...pkt, steps: { n: 0 } }).map(o => (o.v === 'end'
+      ? { ...o, v: chain.policy === 'drop' ? 'drop' : 'accept', rule: null, policy: true } : o));
+    if (outs.every(o => o.v === 'drop')) return { state: 'blocked', via: describe(outs.find(o => o.rule) || outs[0]) };
+    if (outs.every(o => o.v === 'accept')) {
+      const entry = outs.map(portEntry).find(Boolean);
+      const pick = entry || outs.find(o => o.rule) || outs[0];
+      const s = entry ? 2 : pick.rule ? 1 : 0;
+      if (s > score) { accepted = pick; score = s; }
+      continue;
+    }
+    if (!doubt) {
+      const o = outs.find(x => x.doubt) || outs.find(x => x.v === 'unknown') || outs[0];
+      doubt = o.doubt || o;
+    }
+  }
+  if (doubt) return { state: 'unknown', via: describe(doubt) };
+  return { state: 'open', via: accepted ? describe(accepted) : { type: 'nofilter' } };
+}
+
+// Per-interface verdict for one listening port. Blocked ports are re-checked
+// from each address range that some accept rule names, to find "only from X".
+function rulesVerdict(model, iface, row, families) {
+  const results = families.map(family => {
+    const pkt = {
+      family, proto: row.protocol, port: row.port, iface: iface.name, source: null,
+      localAddrs: iface.addresses.map(a => addrRange(a.address)).filter(Boolean),
+    };
+    let r = evaluatePacket(model, pkt);
+    if (r.state === 'blocked') {
+      const allowed = [];
+      for (const src of model.probeSources) {
+        if (src.family && src.family !== family) continue;
+        const p = evaluatePacket(model, { ...pkt, source: src });
+        if (p.state === 'open') allowed.push({ src, via: p.via });
+      }
+      if (allowed.length) r = { state: 'limited', via: { ...allowed[0].via, source: allowed.map(a => a.src.text).join(', ') } };
+    }
+    return r;
+  });
+  const pick = s => results.find(r => r.state === s);
+  return pick('open') || pick('limited') || pick('unknown') || results[0] || { state: 'blocked' };
+}
+
+// ── nftables JSON (`nft -j list ruleset`) ──
+
+function nftFlatValues(right, sets, family, table) {
+  if (right === null || right === undefined) return [];
+  if (Array.isArray(right)) return right.flatMap(v => nftFlatValues(v, sets, family, table));
+  if (typeof right === 'string' && right.startsWith('@')) {
+    const s = sets.get(chainKey(family, table, right.slice(1)));
+    return s ? nftFlatValues(s.elem || [], sets, family, table) : null;
+  }
+  if (typeof right === 'object') {
+    if (Array.isArray(right.set)) return nftFlatValues(right.set, sets, family, table);
+    if (right.elem && typeof right.elem === 'object' && 'val' in right.elem) return nftFlatValues(right.elem.val, sets, family, table);
+    if (right.prefix || right.range) return [right];
+    return null;
+  }
+  return [right];
+}
+
+const UNKNOWN = { k: 'unknown' };
+
+function nftCond(m, sets, family, table) {
+  const op = m.op || '==';
+  const neg = op === '!=';
+  const left = m.left || {};
+  const vals = nftFlatValues(m.right, sets, family, table);
+  const cmp = ['==', '!=', 'in'].includes(op);
+  if (vals && vals.some(v => v === null)) return UNKNOWN;
+  if (left.meta) {
+    if (!cmp || !vals) return UNKNOWN;
+    const key = left.meta.key;
+    if (key === 'iifname' || key === 'iif') return { k: 'iif', values: vals.map(String), neg };
+    if (key === 'l4proto') return { k: 'l4proto', values: vals.map(protoName), neg };
+    if (key === 'nfproto') return { k: 'family', values: vals.map(String), neg };
+    if (key === 'pkttype') return { k: 'pkttype', values: vals.map(String), neg };
+    return UNKNOWN;
+  }
+  if (left.payload) {
+    const { protocol, field } = left.payload;
+    if (protocol === 'ip' || protocol === 'ip6') {
+      const fam = protocol === 'ip' ? 'ipv4' : 'ipv6';
+      if ((field === 'saddr' || field === 'daddr') && cmp && vals) {
+        const ranges = vals.map(addrRange);
+        if (ranges.some(r => !r)) return { k: 'unknown', family: fam };
+        return { k: field, family: fam, ranges, neg };
+      }
+      if ((field === 'protocol' || field === 'nexthdr') && cmp && vals) return { k: 'l4proto', family: fam, values: vals.map(protoName), neg };
+      return { k: 'unknown', family: fam };
+    }
+    if (field === 'dport' || field === 'sport') {
+      const proto = protocol === 'th' ? 'th' : protoName(protocol);
+      if (vals && vals.length === 1 && ['<', '>', '<=', '>='].includes(op)) {
+        const n = portValue(vals[0]);
+        if (n == null) return { k: field, proto, ranges: null, neg: false };
+        const r = op === '<' ? [0, n - 1] : op === '<=' ? [0, n] : op === '>' ? [n + 1, 65535] : [n, 65535];
+        return { k: field, proto, ranges: [r], neg: false };
+      }
+      return { k: field, proto, ranges: cmp && vals ? portRanges(vals) : null, neg };
+    }
+    if (L4_PROTOS.has(protocol)) return { k: 'l4implied', proto: protoName(protocol) };
+    return UNKNOWN;
+  }
+  if (left.ct && left.ct.key === 'state' && cmp && vals) return { k: 'ct', values: vals.map(v => String(v).toLowerCase()), neg };
+  if (left.fib && left.fib.result === 'type' && (left.fib.flags || []).includes('daddr') && cmp && vals) {
+    return { k: 'addrtype', values: vals.map(v => String(v).toLowerCase()), neg };
+  }
+  if (Array.isArray(left['&'])) {
+    const p = left['&'][0] && left['&'][0].payload;
+    if (p && p.protocol === 'tcp' && p.field === 'flags' && vals && vals.length === 1 && vals[0] === 'syn' && op !== '!=') return { k: 'syn', proto: 'tcp', neg: false };
+    if (p && L4_PROTOS.has(p.protocol)) return { k: 'l4implied', proto: protoName(p.protocol) };
+  }
+  return UNKNOWN;
+}
+
+function nftVerdict(v) {
+  if (!v || typeof v !== 'object') return null;
+  if ('accept' in v) return { kind: 'accept' };
+  if ('drop' in v) return { kind: 'drop' };
+  if ('reject' in v) return { kind: 'reject' };
+  if ('return' in v) return { kind: 'return' };
+  if ('continue' in v) return { kind: 'none' };
+  if (v.jump) return { kind: 'jump', target: v.jump.target };
+  if (v.goto) return { kind: 'goto', target: v.goto.target };
+  if ('queue' in v) return { kind: 'unknown' };
+  return null;
+}
+
+const NFT_NON_TERMINAL = new Set(['counter', 'log', 'mangle', 'notrack', 'set', 'map', 'dup', 'ct helper', 'ct timeout', 'ct expectation',
+  'flow', 'meter', 'synproxy', 'tproxy', 'secmark', 'snat', 'dnat', 'masquerade', 'redirect', 'fwd', 'xt']);
+const RATE_XT = new Set(['limit', 'hashlimit', 'recent', 'connlimit', 'quota']);
+const LOG_TARGETS = new Set(['LOG', 'NFLOG', 'ULOG', 'MARK', 'CONNMARK', 'CT', 'TRACE', 'NOTRACK', 'AUDIT', 'CLASSIFY', 'DSCP', 'TOS', 'TTL', 'HL',
+  'TCPMSS', 'SET', 'CHECKSUM', 'TEE', 'LED', 'SECMARK', 'CONNSECMARK', 'IDLETIMER', 'RATEEST', 'TCPOPTSTRIP']);
+
+// Readable text for an nft JSON expression (display only).
+function nftText(e) {
+  const k = Object.keys(e || {})[0];
+  const v = e && e[k];
+  const val = r => {
+    if (r === null || r === undefined) return '';
+    if (Array.isArray(r)) return r.map(val).join(',');
+    if (typeof r !== 'object') return typeof r === 'string' && !r.startsWith('@') && !/^[\w.:/-]+$/.test(r) ? JSON.stringify(r) : String(r);
+    if (r.set) return `{ ${r.set.map(x => (Array.isArray(x) ? `${val(x[0])} : ${val(x[1])}` : val(x))).join(', ')} }`;
+    if (r.prefix) return `${r.prefix.addr}/${r.prefix.len}`;
+    if (r.range) return `${val(r.range[0])}-${val(r.range[1])}`;
+    if (r.meta) return r.meta.key === 'iifname' || r.meta.key === 'oifname' || r.meta.key === 'iif' || r.meta.key === 'oif' ? r.meta.key : `meta ${r.meta.key}`;
+    if (r.payload) return `${r.payload.protocol} ${r.payload.field}`;
+    if (r.ct) return `ct ${r.ct.key}`;
+    if (r.fib) return `fib ${(r.fib.flags || []).join(' . ')} ${r.fib.result}`;
+    if (r['&']) return `${val(r['&'][0])} & ${val(r['&'][1])}`;
+    if (r.elem) return val(r.elem.val);
+    const vd = nftVerdict(r);
+    if (vd) return vd.target ? `${vd.kind} ${vd.target}` : vd.kind === 'none' ? 'continue' : vd.kind;
+    return Object.keys(r)[0] || '';
+  };
+  if (k === 'match') {
+    const left = val(v.left);
+    const right = (v.left && v.left.meta && /^(iif|oif)name$/.test(v.left.meta.key) && typeof v.right === 'string') ? JSON.stringify(v.right) : val(v.right);
+    return `${left} ${v.op === '==' || v.op === 'in' ? '' : `${v.op} `}${right}`;
+  }
+  if (k === 'counter') return '';
+  if (k === 'log') return v && v.prefix ? `log prefix ${JSON.stringify(v.prefix)}` : 'log';
+  if (k === 'limit') return v ? `limit rate ${v.inv ? 'over ' : ''}${v.rate}/${v.per}` : 'limit';
+  if (k === 'reject') return v && v.expr ? `reject with ${v.type || 'icmp'} ${v.expr}` : 'reject';
+  if (k === 'vmap') return `${val(v.key)} vmap ${val(v.data)}`;
+  if (k === 'xt') return v ? `xt ${v.type} "${v.name}"` : 'xt';
+  const vd = nftVerdict(e);
+  if (vd) return vd.target ? `${vd.kind} ${vd.target}` : vd.kind === 'none' ? 'continue' : vd.kind;
+  return k || '';
+}
+
+function nftRule(r, sets) {
+  const conds = [];
+  let verdict = null;
+  for (const e of r.expr || []) {
+    const k = Object.keys(e || {})[0];
+    const v = e[k];
+    if (verdict) break;
+    if (k === 'match') { conds.push(nftCond(v, sets, r.family, r.table)); continue; }
+    if (k === 'limit' || k === 'quota') { conds.push({ k: 'rate' }); continue; }
+    if (k === 'xt') {
+      if (!v) { conds.push(UNKNOWN); continue; }
+      if (v.type === 'target') {
+        const t = String(v.name || '').toUpperCase();
+        if (t === 'ACCEPT') verdict = { kind: 'accept' };
+        else if (t === 'DROP') verdict = { kind: 'drop' };
+        else if (t === 'REJECT') verdict = { kind: 'reject' };
+        else if (!LOG_TARGETS.has(t)) verdict = { kind: 'unknown' };
+        continue;
+      }
+      if (v.name === 'comment') continue;
+      conds.push(RATE_XT.has(v.name) ? { k: 'rate' } : UNKNOWN);
+      continue;
+    }
+    if (k === 'vmap') {
+      const entries = [];
+      let pairs = null;
+      if (v.data && Array.isArray(v.data.set)) pairs = v.data.set;
+      else if (typeof v.data === 'string' && v.data.startsWith('@')) {
+        const named = sets.get(chainKey(r.family, r.table, v.data.slice(1)));
+        pairs = named && Array.isArray(named.elem) ? named.elem : null;
+      }
+      if (!pairs) { verdict = { kind: 'unknown' }; continue; }
+      for (const p of pairs) {
+        const pair = Array.isArray(p) && p.length === 2 ? p : null;
+        const vd = pair && nftVerdict(pair[1]);
+        if (!vd) { entries.length = 0; break; }
+        entries.push({ cond: nftCond({ op: '==', left: v.key, right: pair[0] }, sets, r.family, r.table), verdict: vd });
+      }
+      verdict = entries.length ? { kind: 'vmap', entries } : { kind: 'unknown' };
+      continue;
+    }
+    const vd = nftVerdict(e);
+    if (vd) { verdict = vd; continue; }
+    if (NFT_NON_TERMINAL.has(k)) continue;
+    conds.push(UNKNOWN);
+  }
+  const text = (r.expr || []).map(nftText).filter(Boolean).join(' ') + (r.comment ? ` comment ${JSON.stringify(r.comment)}` : '');
+  return { conds, verdict: verdict || { kind: 'none' }, text: text.trim() || '(empty rule)', handle: r.handle };
+}
+
+function parseNftJson(text) {
+  let doc;
+  try { doc = JSON.parse(text); } catch { return null; }
+  const items = doc && Array.isArray(doc.nftables) ? doc.nftables : null;
+  if (!items) return null;
+  const sets = new Map();
+  const byKey = new Map();
+  const chains = [];
+  const tables = [];
+  for (const it of items) {
+    const s = it.set || it.map;
+    if (s) sets.set(chainKey(s.family, s.table, s.name), s);
+    if (it.table) tables.push({ family: it.table.family, name: it.table.name });
+  }
+  for (const it of items) {
+    if (!it.chain) continue;
+    const c = it.chain;
+    const prio = typeof c.prio === 'number' ? c.prio : Number(c.prio);
+    const ch = {
+      family: c.family, table: c.table, name: c.name, hook: c.hook || null, type: c.type || null,
+      priority: Number.isFinite(prio) ? prio : 0, policy: c.hook ? (c.policy || 'accept') : null, rules: [], origin: 'nftables',
+    };
+    chains.push(ch);
+    byKey.set(chainKey(c.family, c.table, c.name), ch);
+  }
+  for (const it of items) {
+    if (!it.rule) continue;
+    const ch = byKey.get(chainKey(it.rule.family, it.rule.table, it.rule.chain));
+    if (ch) ch.rules.push(nftRule(it.rule, sets));
+  }
+  return { chains, tables };
+}
+
+// ── iptables-save / ip6tables-save ──
+
+function tokenize(line) {
+  const out = [];
+  const re = /"((?:[^"\\]|\\.)*)"|(\S+)/g;
+  let m;
+  while ((m = re.exec(line))) out.push(m[1] !== undefined ? m[1].replace(/\\(.)/g, '$1') : m[2]);
+  return out;
+}
+
+const IPT_PRIORITY = { raw: -300, mangle: -150, filter: 0, security: 50 };
+const NO_ARG = new Set(['--syn', '--set', '--update', '--rcheck', '--remove', '--rsource', '--rdest', '--rttl', '--reap', '--log-tcp-sequence',
+  '--log-tcp-options', '--log-ip-options', '--log-uid', '--log-macdecode', '-f', '--fragment', '--limit-iface-in', '--limit-iface-out',
+  '--connlimit-saddr', '--connlimit-daddr', '--return-nomatch', '--update-counters', '--update-subcounters', '--no-match-subcounters']);
+const TWO_ARG = new Set(['--tcp-flags', '--match-set']);
+
+function iptRule(t, family, text) {
+  const fam = family === 'ip' ? 'ipv4' : 'ipv6';
+  const conds = [];
+  let verdict = { kind: 'none' };
+  let proto = null;
+  let neg = false;
+  let target = false;
+  let rate = false;
+  const addRate = () => { if (!rate) { rate = true; conds.push({ k: 'rate' }); } };
+  for (let i = 0; i < t.length; i++) {
+    const tok = t[i];
+    if (tok === '!') { neg = true; continue; }
+    const arity = NO_ARG.has(tok) ? 0 : TWO_ARG.has(tok) ? 2 : 1;
+    const args = t.slice(i + 1, i + 1 + arity);
+    let used = arity;
+    const n = neg;
+    neg = false;
+    if (target) {
+      // Target options (--reject-with, --log-prefix, ...): skip with their values.
+      if (!tok.startsWith('-')) continue;
+      used = NO_ARG.has(tok) ? 0 : 1;
+    } else if (tok === '-i' || tok === '--in-interface') conds.push({ k: 'iif', values: [args[0].replace(/\+$/, '*')], neg: n });
+    else if (tok === '-o' || tok === '--out-interface') { /* never set on input */ }
+    else if (tok === '-s' || tok === '--source' || tok === '--src' || tok === '-d' || tok === '--destination' || tok === '--dst') {
+      const ranges = String(args[0]).split(',').map(addrRange);
+      const k = tok.startsWith('-s') || tok === '--source' || tok === '--src' ? 'saddr' : 'daddr';
+      conds.push(ranges.some(r => !r) ? UNKNOWN : { k, family: fam, ranges, neg: n });
+    } else if (tok === '--src-range' || tok === '--dst-range') {
+      const [a, b] = String(args[0]).split('-');
+      const r = addrRange({ range: [a, b] });
+      conds.push(r ? { k: tok === '--src-range' ? 'saddr' : 'daddr', family: fam, ranges: [r], neg: n } : UNKNOWN);
+    } else if (tok === '-p' || tok === '--protocol') {
+      const p = protoName(args[0]);
+      if (!n) proto = p;
+      conds.push({ k: 'l4proto', values: [p], neg: n });
+    } else if (tok === '-m' || tok === '--match') {
+      if (['limit', 'hashlimit', 'connlimit'].includes(args[0])) addRate();
+    } else if (tok === '--dport' || tok === '--destination-port' || tok === '--dports' || tok === '--destination-ports' || tok === '--ports') {
+      conds.push({ k: 'dport', proto, ranges: portRanges([args[0]]), neg: n });
+    } else if (tok === '--sport' || tok === '--source-port' || tok === '--sports' || tok === '--source-ports') {
+      conds.push({ k: 'sport', proto, ranges: portRanges([args[0]]), neg: n });
+    } else if (tok === '--state' || tok === '--ctstate') conds.push({ k: 'ct', values: String(args[0]).toLowerCase().split(','), neg: n });
+    else if (tok === '--dst-type') conds.push({ k: 'addrtype', values: String(args[0]).toLowerCase().split(','), neg: n });
+    else if (tok === '--src-type') conds.push({ k: 'srctype', values: String(args[0]).toLowerCase().split(','), neg: n });
+    else if (tok === '--pkt-type') conds.push({ k: 'pkttype', values: [String(args[0]).toLowerCase()], neg: n });
+    else if (tok === '--syn') conds.push({ k: 'syn', neg: n });
+    else if (tok === '--tcp-flags') conds.push(String(args[1]).toUpperCase() === 'SYN' && /SYN/i.test(args[0]) && /ACK/i.test(args[0]) ? { k: 'syn', neg: n } : UNKNOWN);
+    else if (tok === '-f' || tok === '--fragment') conds.push({ k: 'frag', neg: n });
+    else if (tok === '--match-set') conds.push(args[1] === 'src' ? { k: 'saddr', sets: [args[0]], neg: n } : UNKNOWN);
+    else if (tok === '--mac-source') conds.push({ k: 'saddr', sets: [`MAC ${args[0]}`], neg: n });
+    else if (tok === '--update' || tok === '--rcheck' || tok === '--remove') addRate();
+    else if (['--set', '--rsource', '--rdest', '--rttl', '--reap'].includes(tok)) { /* recent: bookkeeping only */ }
+    else if (tok === '-j' || tok === '--jump' || tok === '-g' || tok === '--goto') {
+      const name = String(args[0]);
+      const up = name.toUpperCase();
+      if (tok === '-g' || tok === '--goto') verdict = { kind: 'goto', target: name };
+      else if (up === 'ACCEPT') verdict = { kind: 'accept' };
+      else if (up === 'DROP') verdict = { kind: 'drop' };
+      else if (up === 'REJECT') verdict = { kind: 'reject' };
+      else if (up === 'RETURN') verdict = { kind: 'return' };
+      else if (LOG_TARGETS.has(name)) verdict = { kind: 'none' };
+      else if (['QUEUE', 'NFQUEUE', 'DNAT', 'SNAT', 'MASQUERADE', 'REDIRECT', 'TPROXY', 'SYNPROXY'].includes(name)) verdict = { kind: 'unknown' };
+      else verdict = { kind: 'jump', target: name };
+      target = true;
+    } else if (/^--(comment|icmp-type|icmpv6-type|limit|limit-burst|hashlimit-|seconds|hitcount|name|mask|connlimit-|log-|reject-with)/.test(tok)) {
+      /* options that do not change the verdict for a first packet */
+      if (tok === '--icmp-type' || tok === '--icmpv6-type') used = 1;
+    } else if (tok === '-c') used = 2;
+    else if (tok.startsWith('-')) {
+      // Unknown option: consume its values and admit we cannot evaluate it.
+      used = 0;
+      while (t[i + 1 + used] !== undefined && !t[i + 1 + used].startsWith('-') && t[i + 1 + used] !== '!') used++;
+      conds.push(UNKNOWN);
+    } else used = 0;
+    i += used;
+  }
+  return { conds, verdict, text };
+}
+
+function parseIptablesSave(text, family) {
+  const s = String(text || '');
+  const header = (s.match(/^# Generated by (.*)$/m) || [])[1] || '';
+  const chains = [];
+  const tables = [];
+  let table = null;
+  let byName = null;
+  for (const raw of s.split('\n')) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('*')) { table = line.slice(1).trim(); byName = new Map(); tables.push(table); continue; }
+    if (line === 'COMMIT') { table = null; continue; }
+    if (!table) continue;
+    if (line.startsWith(':')) {
+      const m = line.match(/^:(\S+)\s+(\S+)/);
+      if (!m) continue;
+      const builtin = m[2] !== '-';
+      const ch = {
+        family, table, name: m[1], hook: builtin ? m[1].toLowerCase() : null, type: table === 'nat' ? 'nat' : 'filter',
+        priority: IPT_PRIORITY[table] ?? 0, policy: builtin ? m[2].toLowerCase() : null, rules: [], origin: 'iptables',
+      };
+      chains.push(ch);
+      byName.set(m[1], ch);
+      continue;
+    }
+    const a = line.match(/^(?:\[\d+:\d+\]\s+)?-A\s+(\S+)\s*(.*)$/);
+    if (a && byName.has(a[1])) byName.get(a[1]).rules.push(iptRule(tokenize(a[2]), family, a[2]));
+  }
+  return { family, chains, tables, header, nftBackend: /nf_tables|nft/i.test(header) };
+}
+
+// One model from everything that was readable. iptables-save is preferred for
+// the tables it prints (with the nf_tables backend nft shows the same tables,
+// sometimes as opaque xt expressions).
+function buildRuleset({ nft, ipt4, ipt6 }) {
+  const chains = new Map();
+  const add = c => chains.set(chainKey(c.family, c.table, c.name), c);
+  const ipt = [ipt4, ipt6].filter(x => x && x.chains.length);
+  for (const x of ipt) for (const c of x.chains) add(c);
+  if (nft) {
+    for (const c of nft.chains) {
+      const same = ipt.find(x => x.family === c.family && x.tables.includes(c.table));
+      if (same) {
+        const names = new Set(same.chains.filter(k => k.table === c.table).map(k => k.name));
+        const nftNames = nft.chains.filter(k => k.family === c.family && k.table === c.table).map(k => k.name);
+        if (same.nftBackend || nftNames.every(nm => names.has(nm))) continue;
+      }
+      add(c);
+    }
+  }
+  const inputChains = [...chains.values()]
+    .filter(c => c.hook === 'input' && c.type !== 'nat' && c.type !== 'route' && ['ip', 'ip6', 'inet'].includes(c.family))
+    .sort((a, b) => a.priority - b.priority);
+
+  // Chains reachable from the input hook, in the order a packet meets them.
+  const reachable = [];
+  const seen = new Set();
+  for (const base of inputChains) {
+    const queue = [base];
+    while (queue.length) {
+      const c = queue.shift();
+      const key = chainKey(c.family, c.table, c.name);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      reachable.push(c);
+      for (const r of c.rules) {
+        const vds = r.verdict.kind === 'vmap' ? r.verdict.entries.map(e => e.verdict) : [r.verdict];
+        for (const vd of vds) {
+          if (vd.target) { const t = chains.get(chainKey(c.family, c.table, vd.target)); if (t) queue.push(t); }
+        }
+      }
+    }
+  }
+
+  // Address ranges that accept rules name: blocked ports are re-checked from these.
+  const probes = new Map();
+  for (const c of reachable) {
+    for (const r of c.rules) {
+      const allows = ['accept', 'jump', 'goto'].includes(r.verdict.kind);
+      const denies = ['drop', 'reject'].includes(r.verdict.kind);
+      for (const cond of r.conds) {
+        if (cond.k !== 'saddr' || !(allows ? !cond.neg : denies && cond.neg)) continue;
+        for (const rg of cond.ranges || []) {
+          if (rangeWithin(rg, LOOPBACK4) || rangeWithin(rg, LOOPBACK6)) continue;
+          if (rg.hi - rg.lo === (rg.family === 'ipv4' ? (1n << 32n) - 1n : (1n << 128n) - 1n)) continue;
+          if (!probes.has(rg.text)) probes.set(rg.text, rg);
+        }
+        for (const s of cond.sets || []) if (!probes.has(`set:${s}`)) probes.set(`set:${s}`, { set: s, text: s.startsWith('MAC ') ? s : `addresses in the ${s} set` });
+      }
+    }
+  }
+  return { chains, inputChains, reachable, probeSources: [...probes.values()].slice(0, 24) };
+}
+
+const ACTIONS = { accept: 'accept', drop: 'drop', reject: 'reject', jump: 'jump', goto: 'goto', return: 'return', none: 'none', vmap: 'map' };
+
+function rulesetForDisplay(model) {
+  return model.reachable
+    .filter(c => model.inputChains.includes(c) || c.rules.length)
+    .map(c => ({
+      id: chainKey(c.family, c.table, c.name),
+      family: c.family, table: c.table, name: c.name, origin: c.origin,
+      base: model.inputChains.includes(c), policy: c.policy, priority: c.priority,
+      total: c.rules.length,
+      rules: c.rules.slice(0, 300).map((r, i) => ({ n: i + 1, text: r.text, action: ACTIONS[r.verdict.kind] || 'other', target: r.verdict.target || null })),
+    }));
+}
+
 // ─── Model ──────────────────────────────────────────────────────────────────
 
 function ruleKey(r) {
@@ -366,9 +1061,10 @@ function zoneVerdict(zone, port, protocol) {
 const isLoopbackAddr = a => /^127\./.test(a) || a === '::1' || a === 'localhost';
 const isWildcard = a => a === '0.0.0.0' || a === '::' || a === '*' || a === '';
 
-// firewallMode: 'firewalld' (zones decide), 'none' (nothing filters: every
+// firewallMode: 'firewalld' (zones decide), 'rules' (iptables/nftables rules
+// read by the agent decide, through `ruleset`), 'none' (nothing filters: every
 // bound port is reachable) or 'unknown' (the rules could not be read).
-function buildListening(sockets, interfaces, zones, defaultZone, dockerPorts, firewallMode = 'firewalld') {
+function buildListening(sockets, interfaces, zones, defaultZone, dockerPorts, firewallMode = 'firewalld', ruleset = null) {
   const zoneByIface = new Map();
   for (const z of zones) if (z.active) for (const i of z.interfaces) zoneByIface.set(i, z);
   const defZone = zones.find(z => z.name === defaultZone) || null;
@@ -398,31 +1094,54 @@ function buildListening(sockets, interfaces, zones, defaultZone, dockerPorts, fi
       if (d.protocol === row.protocol && row.port >= d.from && row.port <= d.to && !row.containers.includes(d.container)) row.containers.push(d.container);
     }
     const ifaces = new Map();
+    const families = new Map(); // interface → IP families the socket accepts there
+    const reach = (i, fams) => {
+      ifaces.set(i.name, i);
+      const set = families.get(i.name) || new Set();
+      for (const f of fams) set.add(f);
+      families.set(i.name, set);
+    };
     let local = true;
     for (const a of row.addresses) {
       if (isLoopbackAddr(a.address) || a.device === 'lo') continue;
       local = false;
+      // 0.0.0.0 is IPv4 only; [::] and * also take IPv4 (dual-stack sockets).
+      const fams = a.address === '0.0.0.0' ? ['ipv4'] : isWildcard(a.address) ? ['ipv4', 'ipv6']
+        : net.isIPv4(a.address) || /^::ffff:/i.test(a.address) ? ['ipv4'] : ['ipv6'];
       if (isWildcard(a.address)) {
-        for (const i of reachableIfaces) if (!a.device || a.device === i.name) ifaces.set(i.name, i);
+        for (const i of reachableIfaces) if (!a.device || a.device === i.name) reach(i, fams);
       } else {
         const owner = addrOwner.get(a.address.toLowerCase()) || (a.device ? interfaces.find(i => i.name === a.device) : null);
-        if (owner && owner.kind !== 'loopback') ifaces.set(owner.name, owner);
+        if (owner && owner.kind !== 'loopback') reach(owner, fams);
       }
     }
     const bypass = row.process === 'docker-proxy';
     const exposure = [];
     for (const i of ifaces.values()) {
       const zone = zoneByIface.get(i.name) || defZone;
-      let verdict = firewallMode === 'none' ? { state: 'open', via: { type: 'nofirewall' } }
-        : firewallMode === 'unknown' ? { state: 'unknown' }
-          : zoneVerdict(zone, row.port, row.protocol);
-      if (verdict.state === 'blocked') {
+      let verdict;
+      if (firewallMode === 'rules') {
+        // Only the families this interface has a usable address in.
+        const has = new Set(i.addresses.filter(x => x.scope !== 'link').map(x => x.family));
+        const want = [...families.get(i.name)];
+        const fams = want.filter(f => has.has(f));
+        verdict = rulesVerdict(ruleset, i, row, fams.length ? fams : want);
+      } else {
+        verdict = firewallMode === 'none' ? { state: 'open', via: { type: 'nofirewall' } }
+          : firewallMode === 'unknown' ? { state: 'unknown' }
+            : zoneVerdict(zone, row.port, row.protocol);
+      }
+      if (verdict.state === 'blocked' && firewallMode === 'firewalld') {
         for (const sz of sourceZones) {
           const v = zoneVerdict(sz, row.port, row.protocol);
           if (v.state !== 'blocked') { verdict = { state: 'limited', via: { ...(v.via || {}), zone: sz.name, source: sz.sources.join(', ') } }; break; }
         }
       }
-      exposure.push({ interface: i.name, kind: i.kind, zone: zone ? zone.name : null, zoneImplicit: !zoneByIface.has(i.name), ...verdict });
+      exposure.push({
+        interface: i.name, kind: i.kind,
+        zone: firewallMode === 'firewalld' && zone ? zone.name : null, zoneImplicit: firewallMode === 'firewalld' && !zoneByIface.has(i.name),
+        ...verdict,
+      });
     }
     let state = 'local';
     if (bypass && !local) state = 'bypass';
@@ -545,35 +1264,64 @@ function register(app, deps = {}) {
   }
 
   // When firewalld is not in charge, something else may still filter (ufw,
-  // hand-written iptables/nftables rules such as Oracle Cloud's images). Only
+  // hand-written iptables/nftables rules such as Oracle Cloud's images). The
+  // agent reads those rules (read-only) so each port gets a real verdict. Only
   // claim "nothing filters" when the ruleset was read and proves it.
   async function readOtherFirewall() {
+    let ufw = false;
     try {
       const u = await runCmd(UFW_CMD, ['status'], 10000);
-      if (u.code === 0 && /Status:\s*active/i.test(u.stdout)) return { state: 'filtering', tool: 'ufw' };
+      ufw = u.code === 0 && /Status:\s*active/i.test(u.stdout);
     } catch {}
-    try {
-      const n = await runCmd(NFT_CMD, ['list', 'ruleset'], 15000);
-      if (n.code !== 0) return { state: 'unchecked', tool: null };
-      const chains = nftFiltersInput(n.stdout);
-      return chains.length ? { state: 'filtering', tool: 'nftables', chains } : { state: 'clear', tool: null };
-    } catch { return { state: 'unchecked', tool: null }; }
+    const out = (spec, args) => runCmd(spec, args, 15000).then(r => (r.code === 0 ? r.stdout : null), () => null);
+    const [nftJson, ipt4Text, ipt6Text] = await Promise.all([
+      out(NFT_CMD, ['-j', 'list', 'ruleset']), out(IPT_SAVE_CMD, []), out(IP6T_SAVE_CMD, []),
+    ]);
+    const nft = nftJson != null ? parseNftJson(nftJson) : null;
+    const ipt4 = ipt4Text != null ? parseIptablesSave(ipt4Text, 'ip') : null;
+    const ipt6 = ipt6Text != null ? parseIptablesSave(ipt6Text, 'ip6') : null;
+    if (!nft && !(ipt4 && ipt4.chains.length) && !(ipt6 && ipt6.chains.length)) {
+      // Nothing structured: fall back to spotting filtering chains in nft's text.
+      if (ufw) return { state: 'filtering', tool: 'ufw' };
+      try {
+        const n = await runCmd(NFT_CMD, ['list', 'ruleset'], 15000);
+        if (n.code !== 0) return { state: 'unchecked', tool: null };
+        const chains = nftFiltersInput(n.stdout);
+        return chains.length ? { state: 'filtering', tool: 'nftables', chains } : { state: 'clear', tool: null };
+      } catch { return { state: 'unchecked', tool: null }; }
+    }
+    const model = buildRuleset({ nft, ipt4, ipt6 });
+    const chains = [...new Set(model.inputChains
+      .filter(c => c.policy === 'drop' || c.rules.some(r => r.verdict.kind === 'drop' || r.verdict.kind === 'reject'))
+      .map(c => c.name))];
+    const tool = ufw ? 'ufw'
+      : model.inputChains.some(c => c.origin === 'iptables' && (c.rules.length || c.policy === 'drop')) ? 'iptables' : 'nftables';
+    return { state: chains.length || ufw ? 'filtering' : 'clear', tool, chains, rules: rulesetForDisplay(model), model };
   }
 
   async function overview() {
     const [firewall, sock, ifs, dockerPorts] = await Promise.all([readFirewall(), readSockets(), readInterfaces(), readDockerPorts()]);
     const zones = firewall.zones || [];
     let mode = 'firewalld';
+    let ruleset = null;
     if (!firewall.running) {
-      firewall.other = firewall.canManage === false ? { state: 'unchecked', tool: null } : await readOtherFirewall();
-      mode = firewall.other.state === 'clear' ? 'none' : 'unknown';
+      const other = firewall.canManage === false ? { state: 'unchecked', tool: null } : await readOtherFirewall();
+      ruleset = other.model || null;
+      delete other.model;
+      firewall.other = other;
+      mode = ruleset ? 'rules' : other.state === 'clear' ? 'none' : 'unknown';
     }
-    const listening = buildListening(sock.sockets, ifs.interfaces, zones, firewall.defaultZone, dockerPorts, mode);
+    const listening = buildListening(sock.sockets, ifs.interfaces, zones, firewall.defaultZone, dockerPorts, mode, ruleset);
+    // A jumped-to chain can filter even when no input chain drops on its own.
+    if (ruleset && firewall.other.state === 'clear' && listening.some(l => l.exposure.some(e => e.state !== 'open'))) {
+      firewall.other.state = 'filtering';
+    }
     const sshPorts = new Set([22, ...listening.filter(l => l.process === 'sshd' && l.protocol === 'tcp').map(l => l.port)]);
 
     // Which zone each interface is in (explicit, or the default zone).
     const interfaces = ifs.interfaces.map(i => {
       const z = zones.find(zz => zz.active && zz.interfaces.includes(i.name));
+      if (!firewall.running) return { ...i, zone: null, zoneImplicit: false };
       return { ...i, zone: z ? z.name : (i.kind === 'loopback' ? null : firewall.defaultZone), zoneImplicit: !z && i.kind !== 'loopback' };
     });
     for (const z of zones) {
@@ -745,5 +1493,6 @@ module.exports = {
   // exported for tests
   parseZones, parseRichRule, parseSs, parseDockerPorts, parseIpJson, parseServiceXml, nftFiltersInput,
   mergeZones, zoneVerdict, buildListening, validPort, validSource, commandSpec,
+  parseNftJson, parseIptablesSave, buildRuleset, evaluatePacket, rulesVerdict, rulesetForDisplay, addrRange,
   _resetCaches: () => { serviceDefsCache = { at: 0, value: null }; },
 };

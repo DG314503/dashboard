@@ -1,6 +1,6 @@
 {
   "name": "dashboard-agent",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "Server agent — dials out to the dashboard hub and proxies local server management over a tunnel.",
   "main": "tunnel.js",
   "engines": {
